@@ -1,66 +1,101 @@
-    # B18b -- snapshot-loaded for the JUNE file only (decision 2026-10-17):
-    ...
-    "acb_amount", "agmi_amount", "agls_amount", "shadow_val",
-    # Residual recon columns (decision 2026-10-18, June close-out): the
-    # paid_up/render CODE fixes live in Step 11 and wait for the deferred
-    # rerun; until then the June values come from the snapshot. REVISIT at
-    # the post-feedback Step-11 rerun.
-    "annuity_frequency",        # 1,144,092  string render '1.0000000000'
-    "paid_up_sa_curr",          #   306,422  quotient-scale regression
-    "cust_init_sales_markup",   #   102,451  string render '0E-10'
-    "special_bonus_2021",       #     5,862  bonus vintage residue
-    "special_bonus",            #     5,780  bonus vintage residue
-    "account_val",              #     2,474  fund-family vintage
-    "annual_prem_ps_curr",      #       186  JL booking-freq vintage
-    "rider_wp_sa",              #       115  L007A01 vintage
-    "date_of_mode_chage",       #        77  D-TRAD-14 B13 echo
-    "basic_ap",                 #        64  precision + 1 GSSK vintage row
-    "product_code",             #        35  LSN boundary-day rows + GSSK
-    "aamv",                     #        29  D-TRAD-1 cursor multiplicity
-    "loan_tenure",              #         7  D-TRAD-6 family
-    "loan_amount",              #         5  D-TRAD-6 family
-    "ph_dob",                   #         1
-    "ph_sex",                   #         1
-]
+"""
+Group valuation -- date-storage probe (read-only, one notebook cell)
+
+Why: step-1 validation showed (a) GTLN reserves / outstanding days short by
+~0.16% with fractional day totals where Oracle's are whole numbers, and
+(b) moratorium_data1, group_summary_temp_upld, group_summary_deletion all EMPTY.
+Both point at how Oracle DATEs are stored in each bronze table:
+  convention U: Oracle wall clock stored as UTC      -> pure dates at 00:00:00 UTC
+  convention I: true instant, Oracle clock = IST     -> pure dates at 18:30:00 UTC (previous day)
+Our code assumed U everywhere. This probe measures each table/column, and
+tests the detail<->summary UPLOAD_DATE join both ways.
+Nothing is written.
+"""
+import getpass
+
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+
+S3_ACCESS_KEY = ""
+S3_SECRET_KEY = ""
+S3_ENDPOINT = "10.3.6.81"
+SCHEME = "0363849026"          # the GTLN scheme that differs
+
+P = {
+    "cert":    "s3a://sn-layer/customer.azbj_certificate_policy/",
+    "detail":  "s3a://sn-layer/azbj_grp_upload_detail/",
+    "summary": "s3a://sn-layer/sn-layer/customer.azbj_grp_upload_summary/",
+    "consts":  "s3a://sn-layer/sn-layer/customer.azbj_system_constants/",
+    "vmph":    "s3a://sn-layer/sn-layer/customer.azbj_grp_valuation_mph/",
+    "logs":    "s3a://sn-layer/sn-layer/customer.azbj_grp_valuation_logs/",
+    "mpc":     "s3a://sn-layer/sn-layer/customer.azbj_master_policy_contract/",
+}
 
 
-import boto3, os, re
+def spark_session():
+    s = SparkSession.getActiveSession()
+    if s is None:
+        s = (SparkSession.builder.appName("Group_probe_dates")
+             .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+             .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+             .config("spark.hadoop.fs.s3a.access.key", S3_ACCESS_KEY or getpass.getpass("S3 access key: "))
+             .config("spark.hadoop.fs.s3a.secret.key", S3_SECRET_KEY or getpass.getpass("S3 secret key: "))
+             .config("spark.hadoop.fs.s3a.endpoint", S3_ENDPOINT)
+             .config("spark.hadoop.fs.s3a.path.style.access", "true")
+             .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
+             .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
+             .getOrCreate())
+    s.conf.set("spark.sql.session.timeZone", "Asia/Kolkata")
+    return s
 
-s3 = boto3.client("s3", endpoint_url=os.environ["BALIC_S3_ENDPOINT"],
-                  aws_access_key_id=os.environ["BALIC_S3_ACCESS_KEY"],
-                  aws_secret_access_key=os.environ["BALIC_S3_SECRET_KEY"])
-BUCKET  = "gold"
-STAGING = "Valuation/June_Run/Gold/June26/filegen/Trad/_staging_VAL_TRAD_JUN2026.TXT/"
-FINAL   = "Valuation/June_Run/Gold/June26/filegen/Trad/VAL_TRAD_JUN2026.TXT"
 
-parts, token = [], None
-while True:
-    kw = dict(Bucket=BUCKET, Prefix=STAGING)
-    if token: kw["ContinuationToken"] = token
-    r = s3.list_objects_v2(**kw)
-    for o in r.get("Contents", []):
-        if o["Key"].rsplit("/", 1)[-1].startswith("part-") and o["Size"] > 0:
-            parts.append((o["Key"], o["Size"]))
-    if not r.get("IsTruncated"): break
-    token = r["NextContinuationToken"]
-parts.sort(key=lambda p: p[0])
-print(len(parts), "parts,", sum(s for _, s in parts), "bytes")
-assert parts and all(s >= 5*1024*1024 for _, s in parts[:-1]), "part-size check"
+spark = spark_session()
+rd = lambda k: spark.read.format("delta").load(P[k])                       # noqa: E731
+tod = lambda c: F.format_string("%02d:%02d:%02d", (F.pmod(F.unix_timestamp(c), 86400) / 3600).cast("int"),   # noqa: E731
+                                (F.pmod(F.unix_timestamp(c), 3600) / 60).cast("int"), F.pmod(F.unix_timestamp(c), 60))
 
-mpu = s3.create_multipart_upload(Bucket=BUCKET, Key=FINAL)
-try:
-    etags = [{"PartNumber": i,
-              "ETag": s3.upload_part_copy(Bucket=BUCKET, Key=FINAL,
-                        UploadId=mpu["UploadId"], PartNumber=i,
-                        CopySource={"Bucket": BUCKET, "Key": k})
-                       ["CopyPartResult"]["ETag"]}
-             for i, (k, _) in enumerate(parts, 1)]
-    s3.complete_multipart_upload(Bucket=BUCKET, Key=FINAL,
-        UploadId=mpu["UploadId"], MultipartUpload={"Parts": etags})
-    print("DONE ->", FINAL)
-finally:
-    pass  # on failure: s3.abort_multipart_upload(...)
 
-# cleanup staging after you confirm the file looks right:
-# (rerun the list loop and delete_objects on all STAGING keys)
+def time_of_day(df, col, label):
+    print(f"\n--- {label}.{col}: UTC time of day, top 5  (00:00:00 = convention U, 18:30:00 = convention I)")
+    (df.where(F.col(col).isNotNull()).select(tod(col).alias("utc_time_of_day"))
+       .groupBy("utc_time_of_day").count().orderBy(F.desc("count")).show(5, False))
 
+
+# 1. time-of-day per table/column
+cert_s = rd("cert").where(F.col("MASTER_POLICY_NO") == SCHEME)
+time_of_day(cert_s, "RISK_COVERAGE_END_DATE", f"certificate[{SCHEME}]")
+time_of_day(cert_s, "MEMBER_DOJ", f"certificate[{SCHEME}]")
+det = rd("detail")
+time_of_day(det.sample(0.001, seed=1), "OPUS_DATE", "upload_detail (0.1% sample)")
+time_of_day(det.sample(0.001, seed=1), "UPLOAD_DATE", "upload_detail (0.1% sample)")
+summ = rd("summary")
+time_of_day(summ, "UPLOAD_DATE", "upload_summary")
+time_of_day(rd("vmph"), "VALUATION_DATE", "valuation_mph")
+time_of_day(rd("consts").where(F.col("SYS_CODE") == "IRR_INTRIM_RATE"), "START_DATE", "system_constants")
+time_of_day(rd("logs"), "CREATION_DATE", "valuation_logs")
+time_of_day(rd("mpc"), "TERM_START_DATE", "master_policy_contract")
+
+# 2. June upload detail: how many rows, by status, under both conventions
+print("\n--- upload_detail rows with OPUS_DATE in June 2026")
+e = F.unix_timestamp("OPUS_DATE")
+U = (e >= F.lit(1780272000)) & (e <= F.lit(1782777600))                  # 2026-06-01 .. 2026-06-30 00:00 UTC
+I = (e >= F.lit(1780272000 - 19800)) & (e <= F.lit(1782777600 - 19800))  # same dates, IST midnight
+det.select(F.sum(U.cast("long")).alias("conv_U"), F.sum(I.cast("long")).alias("conv_I"),
+           F.max("OPUS_DATE").alias("max_opus_date"), F.max("UPLOAD_DATE").alias("max_upload_date")).show(1, False)
+det.where(U | I).groupBy("RECORD_STATUS", "UPLOAD_TYPE").count().orderBy(F.desc("count")).show(30, False)
+
+# 3. detail <-> summary join on (scheme, upload_date, type): exact vs shifted
+print("\n--- June detail rows that find their upload_summary row")
+dj = det.where(U | I).select("MASTER_POLICY_NO", "UPLOAD_TYPE", F.unix_timestamp("UPLOAD_DATE").alias("e"))
+sk = summ.select("MASTER_POLICY_NO", "UPLOAD_TYPE", F.unix_timestamp("UPLOAD_DATE").alias("e")).distinct()
+for label, shift in [("exact", 0), ("summary +5:30", 19800), ("summary -5:30", -19800)]:
+    n = dj.join(sk.withColumn("e", F.col("e") + shift), ["MASTER_POLICY_NO", "UPLOAD_TYPE", "e"], "left_semi").count()
+    print(f"   {label:<16} {n:,} of {dj.count():,}")
+
+# 4. the operator list: GTLN_MEMBER rows dated after 2026-05-01
+print("\n--- azbj_grp_valuation_mph GTLN_MEMBER rows after 2026-05-01 (with UTC time)")
+(rd("vmph").where((F.col("FILE_NAME") == "GTLN_MEMBER") & (F.col("VALUATION_DATE") >= F.lit("2026-05-01")))
+   .select("MASTER_POLICY_NO", "VALUATION_DATE", tod("VALUATION_DATE").alias("utc_tod"), "NO_OF_MEMBERS", "RESERVES",
+           *[c for c in rd("vmph").columns if c not in ("MASTER_POLICY_NO", "VALUATION_DATE", "NO_OF_MEMBERS",
+                                                       "RESERVES", "SCHEME_TYPE", "FILE_NAME")])
+   .orderBy("MASTER_POLICY_NO", "VALUATION_DATE").show(50, False))
