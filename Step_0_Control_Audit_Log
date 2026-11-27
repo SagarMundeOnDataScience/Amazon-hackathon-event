@@ -1,148 +1,49 @@
-"""
-Group valuation -- row-level reconciliation: gcpl_mfi_valuation_dl vs Oracle's June file
-(read-only, one notebook cell; run after step 1)
+# ===== Group valuation -- MFI deletion file for actuarial (one notebook cell, run after step 1)
+# Oracle: script 11 "MFI deletion data" ->  select * from gcpl_MFI_valuation_dl order by 1, 4  -> Sheet1
+import io, datetime as dt
+from pyspark.sql import SparkSession, functions as F
 
-Compares our table with Oracle's MFI_Deletion_<MON>_<YYYY>.xlsx row by row on
-(MASTER_POLICY_NO, AGE). Excel changed two things that are undone first:
-  - MASTER_POLICY_NO and CHANNEL were turned into numbers (leading zeros lost):
-    both sides are compared with leading zeros removed;
-  - decimals are Excel floats (~15 significant digits): numbers are compared
-    with a tolerance of 1e-9 relative (min 1e-6 absolute), and exact matches
-    are counted separately.
-Prints: row counts, keys only on one side, duplicate keys, and per-column
-mismatches with examples. Nothing is written.
-"""
-import io
-import getpass
-from decimal import Decimal
-
-from pyspark.sql import SparkSession
-
-# ============================================================== RUN SETTINGS
-XLSX_PATH = "s3a://sn-layer/silver/group_valuation/recon/MFI_Deletion_JUN_2026.xlsx"   # where you put the file
+# ---------------------------------------------------------------- RUN SETTINGS
+VALUATION_MONTH = "2026-06"                                   # YYYY-MM
 OUT_BASE = "s3a://sn-layer/silver/group_valuation/"
-SHEET = None                         # None = first sheet
-S3_ACCESS_KEY = ""                   # leave blank: prompted, or reuses the notebook's session
-S3_SECRET_KEY = ""
-S3_ENDPOINT = "10.3.6.81"
-# ============================================================================
+FILE_DIR = OUT_BASE + "files/"                                # where the .xlsx goes on S3
+LOCAL_COPY = True                                             # also save next to the notebook, for download
+KEEP_LEADING_ZEROS = True    # True: MASTER_POLICY_NO / CHANNEL as text ('0316845692').
+                             # False: as numbers, like Oracle's TOAD export (zeros lost)
+# -----------------------------------------------------------------------------
 
-COLS = ["MASTER_POLICY_NO", "SUM_INSURED", "SINGLE_PREMIUM", "AGE", "NO_OF_MEMBERS", "POLICY_TERM", "CHANNEL",
-        "AVERAGE_OUTSTANDING_PERIOD", "TOTAL_OUTSTANDING_PERIOD"]
-NUMERIC = ["SUM_INSURED", "SINGLE_PREMIUM", "AGE", "NO_OF_MEMBERS", "POLICY_TERM", "AVERAGE_OUTSTANDING_PERIOD",
-           "TOTAL_OUTSTANDING_PERIOD"]
+COLS = ["MASTER_POLICY_NO", "SUM_INSURED", "SINGLE_PREMIUM", "AGE", "NO_OF_MEMBERS", "POLICY_TERM",
+        "CHANNEL", "AVERAGE_OUTSTANDING_PERIOD", "TOTAL_OUTSTANDING_PERIOD"]
+spark = SparkSession.getActiveSession()
+spark.conf.set("spark.sql.session.timeZone", "Asia/Kolkata")
+vm = dt.datetime.strptime(VALUATION_MONTH, "%Y-%m")
+file_name = f"MFI_Deletion_{vm.strftime('%b').upper()}_{vm.year}.xlsx"       # MFI_Deletion_JUN_2026.xlsx
 
+df = (spark.read.format("delta").load(OUT_BASE + "gcpl_mfi_valuation_dl/")
+           .select(*COLS)
+           .orderBy(F.col("MASTER_POLICY_NO").asc_nulls_last(), F.col("AGE").asc_nulls_last()))  # ORDER BY 1, 4
+rows = df.collect()                                           # ~12,200 rows: fine on the driver
 
-def spark_session():
-    s = SparkSession.getActiveSession()
-    if s is None:
-        s = (SparkSession.builder.appName("Group_recon_mfi_deletion")
-             .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
-             .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
-             .config("spark.hadoop.fs.s3a.access.key", S3_ACCESS_KEY or getpass.getpass("S3 access key: "))
-             .config("spark.hadoop.fs.s3a.secret.key", S3_SECRET_KEY or getpass.getpass("S3 secret key: "))
-             .config("spark.hadoop.fs.s3a.endpoint", S3_ENDPOINT)
-             .config("spark.hadoop.fs.s3a.path.style.access", "true")
-             .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
-             .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
-             .getOrCreate())
-    s.conf.set("spark.sql.session.timeZone", "Asia/Kolkata")
-    return s
-
-
-def key_text(v):
-    """'0316845692', 316845692 and '316845692' all become '316845692'. NULL stays None."""
+import openpyxl
+wb = openpyxl.Workbook(write_only=True)
+ws = wb.create_sheet("Sheet1")
+ws.append(COLS)
+def cell(c, v):
     if v is None:
         return None
-    if isinstance(v, float) and v.is_integer():
-        v = int(v)
-    t = str(v).strip()
-    return t.lstrip("0") or "0"
+    if c in ("MASTER_POLICY_NO", "CHANNEL"):
+        return v if KEEP_LEADING_ZEROS or not str(v).isdigit() else int(v)
+    return int(v) if v == v.to_integral_value() else float(v)      # Excel stores numbers as doubles
+for r in rows:
+    ws.append([cell(c, r[c]) for c in COLS])
+buf = io.BytesIO(); wb.save(buf); data = buf.getvalue()
 
-
-def num(v):
-    if v is None:
-        return None
-    return Decimal(str(v))
-
-
-def same(a, b):
-    if a is None or b is None:
-        return a is None and b is None
-    return abs(a - b) <= max(Decimal("1e-6"), abs(b) * Decimal("1e-9"))
-
-
-spark = spark_session()
-
-# ---- Oracle file: read the bytes through Spark (S3 credentials already set), parse on the driver
-try:
-    import openpyxl
-except ImportError:
-    raise ImportError("openpyxl is missing: run  %pip install openpyxl  in a cell, then re-run this one")
-raw = spark.read.format("binaryFile").load(XLSX_PATH).select("content").first()
-if raw is None:
-    raise FileNotFoundError(XLSX_PATH)
-wb = openpyxl.load_workbook(io.BytesIO(bytes(raw["content"])), read_only=True, data_only=True)
-ws = wb[SHEET] if SHEET else wb.worksheets[0]
-rows = list(ws.iter_rows(values_only=True))
-head = [str(h).strip().upper() if h is not None else "" for h in rows[0]]
-missing = [c for c in COLS if c not in head]
-if missing:
-    raise ValueError(f"columns not in the file header: {missing}. Header is {head}")
-idx = {c: head.index(c) for c in COLS}
-ora = []
-for r in rows[1:]:
-    if all(v is None for v in r):
-        continue
-    d = {c: r[idx[c]] for c in COLS}
-    ora.append(d)
-
-# ---- our table
-ours = [r.asDict() for r in spark.read.format("delta").load(OUT_BASE + "gcpl_mfi_valuation_dl/").collect()]
-print(f"rows: ours={len(ours):,}  Oracle file={len(ora):,}")
-
-
-def index(rows_, label):
-    out, dup = {}, 0
-    for r in rows_:
-        k = (key_text(r["MASTER_POLICY_NO"]), None if r["AGE"] is None else int(num(r["AGE"])))
-        if k in out:
-            dup += 1
-        out.setdefault(k, []).append(r)
-    print(f"  {label}: {len(out):,} distinct (scheme, age) keys, {dup} duplicate rows")
-    return out
-
-
-io_, ia = index(ours, "ours"), index(ora, "Oracle")
-only_o = sorted(set(io_) - set(ia), key=str)
-only_a = sorted(set(ia) - set(io_), key=str)
-print(f"keys only in ours: {len(only_o)}   examples {only_o[:10]}")
-print(f"keys only in Oracle: {len(only_a)}   examples {only_a[:10]}")
-
-# ---- column by column on common keys (duplicate keys compared in sorted order)
-bad = {c: [] for c in COLS[1:]}
-exact = {c: 0 for c in NUMERIC}
-compared = 0
-for k in sorted(set(io_) & set(ia), key=str):
-    a_rows = sorted(io_[k], key=lambda r: str([r[c] for c in COLS]))
-    b_rows = sorted(ia[k], key=lambda r: str([r[c] for c in COLS]))
-    for ro, rb in zip(a_rows, b_rows):
-        compared += 1
-        for c in NUMERIC:
-            x, y = num(ro[c]), num(rb[c])
-            if not same(x, y):
-                bad[c].append((k, x, y))
-            elif x == y:
-                exact[c] += 1
-        if key_text(ro["CHANNEL"]) != key_text(rb["CHANNEL"]):
-            bad["CHANNEL"].append((k, ro["CHANNEL"], rb["CHANNEL"]))
-
-print(f"\ncompared rows: {compared:,}")
-print(f"{'column':<28}{'mismatches':>12}{'exact (no float rounding)':>28}")
-for c in COLS[1:]:
-    print(f"{c:<28}{len(bad[c]):>12,}{(str(exact[c]) if c in exact else ''):>28}")
-for c, lst in bad.items():
-    for k, x, y in lst[:5]:
-        print(f"   {c}  key={k}  ours={x}  oracle={y}")
-total_bad = sum(len(v) for v in bad.values()) + len(only_o) + len(only_a)
-print("\nRESULT:", "ROW-LEVEL MATCH" if total_bad == 0 else f"{total_bad} differences -- see above")
+# write to S3 through the session's own Hadoop file system (same credentials as the tables)
+jvm, conf = spark._jvm, spark._jsc.hadoopConfiguration()
+path = jvm.org.apache.hadoop.fs.Path(FILE_DIR + file_name)
+out = path.getFileSystem(conf).create(path, True)            # True = overwrite
+out.write(bytearray(data)); out.close()
+if LOCAL_COPY:
+    open(file_name, "wb").write(data)
+print(f"{file_name}: {len(rows):,} rows, {len(data):,} bytes -> {FILE_DIR}{file_name}"
+      + ("  (+ local copy)" if LOCAL_COPY else ""))
