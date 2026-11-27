@@ -1,4 +1,682 @@
 """
+Group valuation -- Step 0: control tables (run this FIRST, every month)
+=============================================================================
+Creates / refreshes the four control tables every later Group step reads:
+
+  run_params    one row per valuation month -- every date the run needs.
+                Replaces SYSDATE and the dates the operator types into scripts.
+  rates         the rows pkg3.rate_updation writes to AZBJ_SYSTEM_CONSTANTS,
+                in the same column layout, kept per valuation month.
+  logs          same shape as AZBJ_GRP_VALUATION_LOGS (+ month, run id).
+  table_state   for every bronze table Oracle changes DURING the run: is the
+                bronze copy before or after that change, and what must our
+                run do about it.
+
+How to run (JupyterHub)
+  Paste this whole file into one cell, set the variables in the RUN SETTINGS
+  block just below the imports, run the cell. Nothing is read from environment
+  variables or the command line.
+
+  The ONLY mandatory setting is VALUATION_MONTH. Each parameter is resolved in
+  this order and the source is recorded in run_params.PARAM_SOURCES:
+    1. MANUAL       a value you set in RUN SETTINGS
+    2. ORACLE_LOG   bronze azbj_grp_valuation_logs, when it belongs to this month
+    3. DERIVED      the rule the Oracle code / operator note uses
+  If a MANUAL value and ORACLE_LOG disagree the job stops. Nothing is guessed silently.
+
+>>> OPEN ITEMS >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+ A. OUT_BASE is a placeholder -- CONFIRM the silver path.
+ B. GTLN_SCRIPT_FY_START, NASIR_FROM/TO, MEMBER_PREV_FY_END, ONOFF_FROM/TO are
+    typed by the operator and never logged. They are DERIVED here (source
+    'DERIVED_UNCONFIRMED'). Set them in RUN SETTINGS if the Oracle team says otherwise.
+ C. QUARTER_START_DATE is derived as the calendar quarter of the valuation date.
+    June-2026 log agrees (01-APR-26). The old script copy shows 01-OCT-2025
+    beside an FY 2025-26 header, so the operator may not follow this rule every
+    month -- the Oracle log wins whenever it is present.
+ D. Deviation from Oracle: rate_updation RETURNS silently when a rate is NULL.
+    We stop with an error instead.
+ E. 4a also sets AZBJ_GRP_INVEST_SUMMARY.GIR_RATE / RETURN_RATE for GGG/GLE/GSG.
+    Not written here: nothing we build reads it (interest engine not ported).
+ F. apply_acc_ext_dedup(): Oracle keeps an ARBITRARY row of each duplicate
+    group. Our survivor is deterministic but not provably the same row.
+<<< OPEN ITEMS <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+"""
+import calendar
+import datetime as dt
+import json
+import getpass
+import re
+import uuid
+from decimal import Decimal
+
+from pyspark.sql import SparkSession, Window
+from pyspark.sql import functions as F
+from pyspark.sql import types as T
+
+# ============================================================== RUN SETTINGS
+# Edit these, then run the cell.
+VALUATION_MONTH = "2026-06"          # YYYY-MM  -- the month being valued (mandatory)
+
+# Leave None for June 2026: run date and rates are read from Oracle's own log.
+# For a month with no Oracle log, set both (rates come from the actuarial mail).
+RUN_DATE = None                      # e.g. "2026-08-04"  (replaces SYSDATE)
+RATES = None                         # e.g. {"GGG": "6.70", "GSG": "6.70", "GLE": "6.70", "SSS_SVS": "6.90", "GSP": "6.60"}
+
+# Dates the operator types into scripts and Oracle never logs. None = derived rule.
+QUARTER_START_DATE = None            # e.g. "2026-04-01"
+GTLN_SCRIPT_FY_START = None          # 5_GTLN_03 / 5_GTLN_06
+NASIR_FROM_DATE = None               # scripts 8, 8_1, 9
+NASIR_TO_DATE = None
+MEMBER_PREV_FY_END = None            # member-level scripts
+ONOFF_FROM_DATE = None
+ONOFF_TO_DATE = None
+
+DEEP_CHECK = False                   # True: also scan azbj_grp_upload_detail for rows loaded after the run (slow)
+REPLACE = False                      # True: overwrite this month's parameters when they changed
+
+OUT_BASE = "s3a://sn-layer/silver/group_valuation/"   # open item A -- CONFIRM the silver path
+FILE_FORMAT = "delta"
+
+# How each bronze table stores Oracle DATEs (measured 2026-11-26 by group_probe_dates.py):
+#   "U" = Oracle clock stored as UTC   -> a pure date reads 00:00:00 UTC
+#   "I" = true instant, Oracle clock is IST -> a pure date reads 18:30:00 UTC the day before
+# "I" tables are converted to the "U" form on read, so all code works on Oracle's clock.
+# Every table with a check column is re-measured on each run and the job stops if it changed.
+DATE_STORAGE = {          # table: (convention, column used to check it)
+    "azbj_certificate_policy": ("I", "RISK_COVERAGE_END_DATE"),
+    "azbj_grp_upload_detail":  ("I", "UPLOAD_DATE"),
+    "azbj_system_constants":   ("I", "START_DATE"),
+    "azbj_grp_invest_monthly": ("U", "DATE_OF_PAYMENT"),
+    "azbj_grp_valuation_logs": ("U", None),            # real times of day: cannot be measured, U confirmed by the run date
+    "azbj_grp_acc_ext":        ("AUTO", "UPLOAD_DATE"),
+}
+
+# S3 credentials: leave blank and you will be prompted (input is hidden).
+# Do NOT type the keys into this cell -- notebooks get saved and shared.
+S3_ACCESS_KEY = ""
+S3_SECRET_KEY = ""
+S3_ENDPOINT = "10.3.6.81"
+# ============================================================================
+
+# Bronze locations (full paths, no prefix)
+BRONZE = {
+    "azbj_grp_valuation_logs": "s3a://sn-layer/sn-layer/customer.azbj_grp_valuation_logs/",
+    "azbj_system_constants":   "s3a://sn-layer/sn-layer/customer.azbj_system_constants/",
+    "azbj_certificate_policy": "s3a://sn-layer/customer.azbj_certificate_policy/",
+    "azbj_grp_acc_ext":        "s3a://sn-layer/sn-layer/customer.azbj_grp_acc_ext/",
+    "azbj_grp_invest_monthly": "s3a://sn-layer/sn-layer/customer.azbj_grp_invest_monthly/",
+    "azbj_grp_upload_detail":  "s3a://sn-layer/azbj_grp_upload_detail/",
+}
+
+CONTROL = {
+    "run_params":  OUT_BASE + "control/run_params/",
+    "rates":       OUT_BASE + "control/rates/",
+    "logs":        OUT_BASE + "control/logs/",
+    "table_state": OUT_BASE + "control/table_state/",
+}
+NUM = T.DecimalType(38, 10)
+RATE_CODES = ["GGG", "GSG", "GLE", "SSS_SVS", "GSP"]
+MORATORIUM_MARK = "UPDATED BACK PREMIUM TIME="
+
+PARAMS_SCHEMA = T.StructType([
+    T.StructField("VALUATION_MONTH", T.DateType()),        # key: first day of the valued month
+    T.StructField("VALUATION_DATE", T.DateType()),         # TRUNC(SYSDATE,'mm') - 1
+    T.StructField("RUN_DATE", T.DateType()),               # TRUNC(SYSDATE) of the run
+    T.StructField("RUN_START_TS", T.StringType()),         # Oracle wall clock, text (no time zone games)
+    T.StructField("FY_START_DATE", T.DateType()),
+    T.StructField("FY_END_DATE", T.DateType()),
+    T.StructField("PREV_FY_END_DATE", T.DateType()),
+    T.StructField("QUARTER_START_DATE", T.DateType()),
+    T.StructField("MONTH_START_DATE", T.DateType()),
+    T.StructField("MONTH_END_DATE", T.DateType()),
+    T.StructField("GTLN_SCRIPT_FY_START", T.DateType()),   # 5_GTLN_03 / 06
+    T.StructField("NASIR_FROM_DATE", T.DateType()),        # 8, 8_1, 9
+    T.StructField("NASIR_TO_DATE", T.DateType()),
+    T.StructField("MEMBER_PREV_FY_END", T.DateType()),     # member-level scripts
+    T.StructField("ONOFF_FROM_DATE", T.DateType()),
+    T.StructField("ONOFF_TO_DATE", T.DateType()),
+    T.StructField("GTLN_MEMBER_JOB_PREV_FY_END", T.DateType()),  # always NULL: Oracle passes an unset variable
+    T.StructField("MORATORIUM_FILE_NAME", T.StringType()),
+    T.StructField("PARAM_SOURCES", T.StringType()),        # json: parameter -> MANUAL / ORACLE_LOG / DERIVED...
+    T.StructField("RUN_ID", T.StringType()),
+])
+RATES_SCHEMA = T.StructType([
+    T.StructField("VALUATION_MONTH", T.DateType()),
+    T.StructField("SYS_TYPE", T.StringType()), T.StructField("SYS_CODE", T.StringType()),
+    T.StructField("SYS_DESC", T.StringType()), T.StructField("NUM_VALUE", NUM),
+    T.StructField("CHAR_VALUE", T.StringType()), T.StructField("DATE_VALUE", T.DateType()),
+    T.StructField("START_DATE", T.DateType()), T.StructField("END_DATE", T.DateType()),
+    T.StructField("RATE_SOURCE", T.StringType()),
+])
+STATE_SCHEMA = T.StructType([
+    T.StructField("VALUATION_MONTH", T.DateType()),
+    T.StructField("TABLE_NAME", T.StringType()),
+    T.StructField("ORACLE_STEP", T.StringType()),          # the Oracle step that changes the table
+    T.StructField("BRONZE_STATE", T.StringType()),         # POST / PRE / REVIEW / NOT_AVAILABLE
+    T.StructField("ORACLE_STATE_FLAG", T.StringType()),    # 'Y' bronze = Oracle end-of-run state, 'N' not
+    T.StructField("ACTION", T.StringType()),               # what our run must do
+    T.StructField("EVIDENCE", T.StringType()),
+])
+LOGS_SCHEMA = T.StructType([
+    T.StructField("VALUATION_MONTH", T.DateType()), T.StructField("LOG_ID", T.LongType()),
+    T.StructField("LOG_MESSAGE", T.StringType()), T.StructField("PROCESS_NAME", T.StringType()),
+    T.StructField("RUN_ID", T.StringType()),
+])   # + CREATION_DATE timestamp, stamped by Spark
+
+
+# ---------------------------------------------------------------------- infra
+def build_spark(app="Group_step0_control"):
+    """Reuses the notebook's session if one exists; sets the time zone either way."""
+    active = SparkSession.getActiveSession()
+    if active is not None:
+        active.conf.set("spark.sql.session.timeZone", "Asia/Kolkata")   # pitfalls A1
+        return active
+    b = SparkSession.builder.appName(app).config("spark.sql.session.timeZone", "Asia/Kolkata")
+    if FILE_FORMAT == "delta":
+        access = S3_ACCESS_KEY or getpass.getpass("S3 access key: ")
+        secret = S3_SECRET_KEY or getpass.getpass("S3 secret key: ")
+        b = (b.config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+              .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+              .config("spark.hadoop.fs.s3a.access.key", access)
+              .config("spark.hadoop.fs.s3a.secret.key", secret)
+              .config("spark.hadoop.fs.s3a.endpoint", S3_ENDPOINT)
+              .config("spark.hadoop.fs.s3a.path.style.access", "true")
+              .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
+              .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem"))
+    spark = b.getOrCreate()
+    spark.conf.set("spark.sql.session.timeZone", "Asia/Kolkata")   # pitfalls A1
+    return spark
+
+
+def read_tbl(spark, path):
+    """Source-read boundary: '' -> NULL on strings and nothing else. Never trim."""
+    df = spark.read.format(FILE_FORMAT).load(path)
+    for f in df.schema.fields:
+        if isinstance(f.dataType, T.StringType):
+            df = df.withColumn(f.name, F.when(F.col(f.name) == "", F.lit(None)).otherwise(F.col(f.name)))
+    return df
+
+
+def try_read(spark, path):
+    """None when the table is not there yet -- callers record NOT_AVAILABLE."""
+    try:
+        return read_tbl(spark, path)
+    except Exception:                                    # noqa: BLE001  path missing / not a table
+        return None
+
+
+def date_storage_of(df, col, sample=20000):
+    """'I', 'U' or None (not a pure-date column / empty / mixed), from the UTC time of day."""
+    tod = F.pmod(F.unix_timestamp(col), F.lit(86400))
+    rows = (df.where(F.col(col).isNotNull()).select(tod.alias("t")).limit(sample)
+              .groupBy("t").count().orderBy(F.desc("count")).collect())
+    if not rows:
+        return None
+    total = sum(r["count"] for r in rows)
+    top = rows[0]
+    if top["count"] < 0.99 * total:
+        return None
+    return {66600: "I", 0: "U"}.get(top["t"])
+
+
+def to_oracle_clock(df):
+    """Convention I -> U: every timestamp column becomes Oracle's own wall clock held as UTC."""
+    for f in df.schema.fields:
+        if isinstance(f.dataType, T.TimestampType):
+            df = df.withColumn(f.name, F.from_utc_timestamp(F.col(f.name), "Asia/Kolkata"))
+    return df
+
+
+def read_src(spark, path, conv, check_col, label=None):
+    """Read a bronze table with Oracle dates on Oracle's clock. Verifies the declared storage."""
+    df = read_tbl(spark, path)
+    seen = date_storage_of(df, check_col) if check_col else None
+    if conv == "AUTO":
+        if seen is None:
+            raise RuntimeError(f"{label or path}: cannot tell how dates are stored from {check_col}. "
+                               "Declare 'U' or 'I' in DATE_STORAGE.")
+        conv = seen
+    elif seen is not None and seen != conv:
+        raise RuntimeError(f"{label or path}: DATE_STORAGE says {conv!r} but {check_col} looks like {seen!r}. "
+                           "The bronze load changed -- review before running.")
+    return to_oracle_clock(df) if conv == "I" else df
+
+
+def read_bronze(spark, name):
+    conv, col = DATE_STORAGE.get(name, ("U", None))
+    return read_src(spark, BRONZE[name], conv, col, name)
+
+
+def try_read_bronze(spark, name):
+    try:
+        return read_bronze(spark, name)
+    except RuntimeError:
+        raise
+    except Exception:                                    # noqa: BLE001  path missing / not a table
+        return None
+
+
+def epoch(d):
+    """Bronze holds Oracle DATEs as the same wall clock at UTC. Compare by epoch."""
+    return calendar.timegm((d.year, d.month, d.day, 0, 0, 0))
+
+
+def _replace_month(spark, name, schema, vm, new_rows):
+    """Small control table: keep other months, replace this month's rows."""
+    old = try_read(spark, CONTROL[name])
+    keep = [r.asDict() for r in old.where(F.col("VALUATION_MONTH") != F.lit(vm)).collect()] if old is not None else []
+    rows = [tuple(r.get(f.name) for f in schema.fields) for r in keep + new_rows]
+    (spark.createDataFrame(rows, schema).coalesce(1)
+          .write.format(FILE_FORMAT).mode("overwrite").option("overwriteSchema", "true").save(CONTROL[name]))
+
+
+# ----------------------------------------------------------------------- logs
+def log_msg(spark, vm, process, message, run_id=None):
+    """pkg3.valuation_logs. LOG_ID = next number within the valuation month."""
+    old = try_read(spark, CONTROL["logs"])
+    nxt = 1
+    if old is not None:
+        m = old.where(F.col("VALUATION_MONTH") == F.lit(vm)).agg(F.max("LOG_ID")).first()[0]
+        nxt = (m or 0) + 1
+    (spark.createDataFrame([(vm, nxt, str(message)[:4000], process, run_id)], LOGS_SCHEMA)
+          .withColumn("CREATION_DATE", F.current_timestamp())
+          .write.format(FILE_FORMAT).mode("append").save(CONTROL["logs"]))
+    print(f"[log {nxt}] {process}: {message}")
+
+
+def process_logged(spark, vm, process):
+    """Oracle's run-once guard: `select count(1) from azbj_grp_valuation_logs where process_name = ...`."""
+    old = try_read(spark, CONTROL["logs"])
+    if old is None:
+        return False
+    return old.where((F.col("VALUATION_MONTH") == F.lit(vm)) & (F.col("PROCESS_NAME") == process)).count() > 0
+
+
+# ------------------------------------------------- what Oracle logged, if any
+def read_oracle_log(spark, vm):
+    """Run start, FY dates, quarter start and rates from bronze azbj_grp_valuation_logs.
+
+    Returns {} unless the log belongs to THIS valuation month, i.e. unless
+    TRUNC(run date,'mm') - 1 is the last day of the valuation month.
+    """
+    logs = try_read(spark, BRONZE["azbj_grp_valuation_logs"])
+    if logs is None:
+        return {}
+    start = (logs.where((F.col("PROCESS_NAME") == "RATE_UPDATION") & F.col("LOG_MESSAGE").startswith("START "))
+                 .orderBy(F.col("LOG_ID").cast("long"))
+                 .select("LOG_MESSAGE", F.unix_timestamp("CREATION_DATE").alias("e")).first())
+    if start is None or start["e"] is None:
+        return {}
+    run_ts = dt.datetime.utcfromtimestamp(start["e"])            # = Oracle wall clock
+    if run_ts.date().replace(day=1) - dt.timedelta(days=1) != month_end(vm):
+        print(f"Oracle log is for a run on {run_ts.date()} -- not this valuation month. Ignored.")
+        return {}
+    out = {"RUN_DATE": run_ts.date(), "RUN_START_TS": run_ts.strftime("%Y-%m-%d %H:%M:%S")}
+    msg = start["LOG_MESSAGE"]
+
+    def ora_date(txt):
+        return dt.datetime.strptime(txt, "%d-%b-%y").date()       # NLS DD-MON-RR
+    m = re.search(r"P_PREV_FY_sTART_DATE=([^,]+),P_PREV_FY_END_dATE=([^,]+)", msg)
+    if m:
+        out["FY_START_DATE"], out["FY_END_DATE"] = ora_date(m.group(1)), ora_date(m.group(2))
+    rates = {}
+    for code, key in [("GGG", "P_GGG_RATE"), ("GSG", "P_gSG_RATE"), ("GLE", "P_GLE_rATE"),
+                      ("SSS_SVS", "p_sss_rate"), ("GSP", "p_gsp_rate")]:
+        r = re.search(key + r"=([0-9.]+)", msg)
+        if r:
+            rates[code] = Decimal("0" + r.group(1) if r.group(1).startswith(".") else r.group(1))
+    if rates:
+        out["RATES"] = rates
+    q = (logs.where((F.col("PROCESS_NAME") == "GEC_RATE_CHECK") & F.col("LOG_MESSAGE").startswith("START "))
+             .orderBy(F.col("LOG_ID").cast("long")).select("LOG_MESSAGE").first())
+    if q:
+        r = re.search(r"P_CURRENT_QUARTER_START_DATE=(\S+)", q["LOG_MESSAGE"])
+        if r:
+            out["QUARTER_START_DATE"] = ora_date(r.group(1))
+    return out
+
+
+def month_end(vm):
+    return vm.replace(day=calendar.monthrange(vm.year, vm.month)[1])
+
+
+# ----------------------------------------------------------------- run params
+def resolve_run_params(vm, manual, ora):
+    """manual / ora: dicts of already-typed values. Returns the params dict."""
+    val = month_end(vm)
+    fy = vm.year if vm.month >= 4 else vm.year - 1
+    derived = {
+        "FY_START_DATE": dt.date(fy, 4, 1), "FY_END_DATE": dt.date(fy + 1, 3, 31),
+        "PREV_FY_END_DATE": dt.date(fy, 3, 31),
+        "QUARTER_START_DATE": dt.date(vm.year, ((vm.month - 1) // 3) * 3 + 1, 1),       # open item C
+        "MONTH_START_DATE": vm, "MONTH_END_DATE": val,
+    }
+    unconfirmed = {                                                                     # open item B
+        "GTLN_SCRIPT_FY_START": derived["FY_START_DATE"],
+        "NASIR_FROM_DATE": vm, "NASIR_TO_DATE": val,
+        "MEMBER_PREV_FY_END": derived["PREV_FY_END_DATE"],
+        "ONOFF_FROM_DATE": vm, "ONOFF_TO_DATE": val,
+    }
+    p, src = {"VALUATION_MONTH": vm, "VALUATION_DATE": val}, {"VALUATION_DATE": "DERIVED"}
+    for k in ["RUN_DATE", "RUN_START_TS"] + list(derived) + list(unconfirmed):
+        c, o = manual.get(k), ora.get(k)
+        if c is not None and o is not None and c != o:
+            raise ValueError(f"{k}: RUN SETTINGS say {c}, Oracle log says {o}. Resolve before running.")
+        if c is not None:
+            p[k], src[k] = c, "MANUAL"
+        elif o is not None:
+            p[k], src[k] = o, "ORACLE_LOG"
+        elif k in derived:
+            p[k], src[k] = derived[k], "DERIVED"
+        elif k in unconfirmed:
+            p[k], src[k] = unconfirmed[k], "DERIVED_UNCONFIRMED"
+        else:
+            p[k] = None
+    if p["RUN_DATE"] is None:
+        raise ValueError("RUN_DATE is not in the Oracle log for this month. Set RUN_DATE in RUN SETTINGS "
+                         "(the day the valuation is run; it replaces SYSDATE).")
+    # the operator's own gate in 1_rate_config.sql: TRUNC(SYSDATE,'mm') - 1 must be the valuation date
+    if p["RUN_DATE"].replace(day=1) - dt.timedelta(days=1) != val:
+        raise ValueError(f"RUN_DATE {p['RUN_DATE']} gives valuation date "
+                         f"{p['RUN_DATE'].replace(day=1) - dt.timedelta(days=1)}, not {val}. Do not proceed.")
+    for k in derived:
+        if src[k] != "DERIVED" and p[k] != derived[k]:
+            print(f"NOTE {k}: {src[k]} value {p[k]} differs from the rule ({derived[k]}). Using {src[k]}.")
+    p["GTLN_MEMBER_JOB_PREV_FY_END"] = None
+    p["MORATORIUM_FILE_NAME"] = "GSSK_MORATORIUM_DATA_" + p["RUN_DATE"].strftime("%b_%Y").upper() + ".csv"
+    p["PARAM_SOURCES"] = json.dumps(src, sort_keys=True)
+    return p
+
+
+def load_run_params(spark, valuation_month):
+    """For later steps. valuation_month: date (first of month) or 'YYYY-MM'. Returns a dict of dates."""
+    vm = parse_month(valuation_month) if isinstance(valuation_month, str) else valuation_month
+    df = try_read(spark, CONTROL["run_params"])
+    rows = df.where(F.col("VALUATION_MONTH") == F.lit(vm)).collect() if df is not None else []
+    if len(rows) != 1:
+        raise RuntimeError(f"run_params has {len(rows)} rows for {vm}. Run group_step0_control.py first.")
+    return rows[0].asDict()
+
+
+# ---------------------------------------------------------------------- rates
+def build_rates(spark, vm, p, rates, source):
+    """pkg3.rate_updation, the AZBJ_SYSTEM_CONSTANTS part.
+
+    GGG/GSG/GLE: delete + insert (so every column is known).
+    SSS_SVS/GSP: UPDATE of num_value only -- other columns stay as they are in
+    AZBJ_SYSTEM_CONSTANTS, so they are carried from bronze when the row exists.
+    """
+    missing = [c for c in RATE_CODES if rates.get(c) is None]
+    if missing:
+        raise ValueError(f"No rate for {missing}. Set RATES in RUN SETTINGS (open item D: Oracle would return silently).")
+    rows = []
+    for c in ["GGG", "GSG", "GLE"]:
+        rows.append(dict(SYS_TYPE="GROUP", SYS_CODE="IRR_INTRIM_RATE", SYS_DESC="INTRIM RATE For the Year",
+                         NUM_VALUE=rates[c], CHAR_VALUE=c, DATE_VALUE=dt.date(2017, 5, 2),
+                         START_DATE=p["FY_START_DATE"], END_DATE=p["FY_END_DATE"]))
+    for c in ["GGG", "GLE", "GSG"]:
+        rows.append(dict(SYS_TYPE="GRP", SYS_CODE=c, SYS_DESC="group account value calc factor", CHAR_VALUE="0"))
+    sc = try_read_bronze(spark, "azbj_system_constants")
+    for c in ["SSS_SVS", "GSP"]:
+        base = dict(SYS_TYPE="GROUP", SYS_CODE="IRR_INTRIM_RATE", CHAR_VALUE=c)
+        if sc is not None:
+            # Dates converted on the Spark side by epoch arithmetic: Oracle's wall-clock date, whatever
+            # time zone the notebook's Python process runs in (collect() would use that zone).
+            def wall(col):
+                return F.date_add(F.to_date(F.lit("1970-01-01")),
+                                  F.floor(F.unix_timestamp(col) / F.lit(86400)).cast("int"))
+            ex = (sc.where((F.col("SYS_TYPE") == "GROUP") & (F.col("SYS_CODE") == "IRR_INTRIM_RATE")
+                           & (F.col("CHAR_VALUE") == c))
+                    .select("SYS_DESC", *[wall(k).alias(k) for k in ("DATE_VALUE", "START_DATE", "END_DATE")],
+                            *[F.date_format(k, "yyyy-MM-dd HH:mm:ss").alias(k + "_RAW")
+                              for k in ("START_DATE", "END_DATE")])
+                    .collect())
+            if len(ex) == 1:
+                e = ex[0].asDict()
+                base["SYS_DESC"] = e.get("SYS_DESC")
+                for k in ("DATE_VALUE", "START_DATE", "END_DATE"):
+                    base[k] = e.get(k)
+                print(f"  {c}: bronze START_DATE as stored={e['START_DATE_RAW']}  END_DATE={e['END_DATE_RAW']} "
+                      f"(session IST)  -> Oracle date {e['START_DATE']} .. {e['END_DATE']}")
+            else:
+                print(f"NOTE {c}: {len(ex)} rows in bronze AZBJ_SYSTEM_CONSTANTS (Oracle UPDATE would touch "
+                      f"{len(ex)}). Rate row written with the other columns NULL.")
+        base["NUM_VALUE"] = rates[c]
+        rows.append(base)
+    for r in rows:
+        r.update(VALUATION_MONTH=vm, RATE_SOURCE=source)
+    _replace_month(spark, "rates", RATES_SCHEMA, vm, rows)
+    return rows
+
+
+# ---------------------------------------------- bronze state vs Oracle's run
+def apply_acc_ext_dedup(acc_ext):
+    """GTLN_01_UPLDDT_CREATE (day 2): keep one row per (mph, upload_date, event_type). Open item F."""
+    in_scope = F.col("UPLOAD_DATE").isNotNull() & F.col("EVENT_TYPE_CODE").isin("MA", "RB", "MD", "ARRB", "ARNB")
+    w = Window.partitionBy("MASTER_POLICY_NO", "UPLOAD_DATE", "EVENT_TYPE_CODE").orderBy(
+        *[F.col(c).cast("string").asc_nulls_last() for c in acc_ext.columns])
+    return (acc_ext.withColumn("_rn", F.when(in_scope, F.row_number().over(w)).otherwise(F.lit(1)))
+                   .where(F.col("_rn") == 1).drop("_rn"))
+
+
+def apply_exception_update(invest_monthly, valuation_date):
+    """pkg3.EXCEPTION_UPDATE: negative account_value at the valuation date -> 0."""
+    hit = (F.unix_timestamp("DATE_OF_PAYMENT") == F.lit(epoch(valuation_date))) & (F.col("ACCOUNT_VALUE") < 0)
+    return invest_monthly.withColumn(
+        "ACCOUNT_VALUE", F.when(hit, F.lit(0).cast(invest_monthly.schema["ACCOUNT_VALUE"].dataType))
+                          .otherwise(F.col("ACCOUNT_VALUE")))
+
+
+def check_table_state(spark, vm, p, rates, deep=False):
+    """One row per (table, Oracle step that changes it). Never fails on a missing table."""
+    out = []
+
+    def add(table, step, state, action, evidence):
+        out.append(dict(VALUATION_MONTH=vm, TABLE_NAME=table, ORACLE_STEP=step, BRONZE_STATE=state,
+                        ORACLE_STATE_FLAG="Y" if state == "POST" else "N", ACTION=action, EVIDENCE=evidence))
+
+    def guarded(table, step, fn):
+        try:
+            df = try_read_bronze(spark, table)
+        except RuntimeError as e:                        # declared date storage no longer true
+            add(table, step, "REVIEW", "DATE STORAGE CHANGED - review", str(e)[:500])
+            return
+        if df is None:
+            add(table, step, "NOT_AVAILABLE", "LOAD TABLE, then re-run step 0", "not found at " + BRONZE[table])
+            return
+        try:
+            fn(df)
+        except Exception as e:                           # noqa: BLE001  e.g. a column missing
+            add(table, step, "REVIEW", "CHECK FAILED - review", str(e)[:500])
+
+    # 1. certificate: moratorium update (premium, tenure, cover end overwritten; marker 'ABC')
+    def cert(df):
+        tag = MORATORIUM_MARK + p["RUN_DATE"].strftime("%d-%b-%y").upper()
+        r = (df.where(F.col("ADD_INSRD_RELATION") == "ABC")
+               .agg(F.count(F.lit(1)).alias("marked"),
+                    F.sum(F.coalesce(F.col("ACTIVITY_LOG").startswith(tag), F.lit(False)).cast("int")).alias("this_run"))
+               .first())
+        marked, this_run = r["marked"], r["this_run"] or 0
+        ev = f"marked={marked}, marked by this run ({tag})={this_run}"
+        if marked and marked == this_run:
+            add("azbj_certificate_policy", "MORATORIUM_UPDATE", "POST",
+                "Jobs that ran before the update: restore from backup columns. GSSK build: use as is.", ev)
+        elif marked == 0:
+            add("azbj_certificate_policy", "MORATORIUM_UPDATE", "PRE",
+                "APPLY the moratorium update to a silver copy before the GSSK build. Earlier jobs: use as is.", ev)
+        else:
+            add("azbj_certificate_policy", "MORATORIUM_UPDATE", "REVIEW",
+                "Markers from another run are present: backup columns are not this run's values. Stop and review.", ev)
+    guarded("azbj_certificate_policy", "MORATORIUM_UPDATE", cert)
+
+    # 2. acc_ext: day-2 duplicate delete
+    def accext(df):
+        d = (df.where(F.col("UPLOAD_DATE").isNotNull() & F.col("EVENT_TYPE_CODE").isin("MA", "RB", "MD", "ARRB", "ARNB"))
+               .groupBy("MASTER_POLICY_NO", "UPLOAD_DATE", "EVENT_TYPE_CODE").count().where(F.col("count") > 1)
+               .agg(F.count(F.lit(1)).alias("g"), F.sum(F.col("count") - 1).alias("x")).first())
+        ev = f"duplicate groups={d['g']}, extra rows={d['x'] or 0}"
+        if d["g"] == 0:
+            add("azbj_grp_acc_ext", "ACC_EXT_DEDUP", "POST",
+                "Use as is. Day-1 GPW (script 03) saw any duplicates Oracle later deleted: not recoverable.", ev)
+        else:
+            add("azbj_grp_acc_ext", "ACC_EXT_DEDUP", "PRE",
+                "Day-1 GPW: use as is. Member upload-date tables: apply_acc_ext_dedup() first.", ev)
+    guarded("azbj_grp_acc_ext", "ACC_EXT_DEDUP", accext)
+
+    # 3. invest_monthly: interest run present, negatives zeroed
+    def invest(df):
+        r = (df.where(F.unix_timestamp("DATE_OF_PAYMENT") == F.lit(epoch(p["VALUATION_DATE"])))
+               .agg(F.count(F.lit(1)).alias("n"), F.sum((F.col("ACCOUNT_VALUE") < 0).cast("int")).alias("neg")).first())
+        ev = f"rows at valuation date={r['n']}, negative account values={r['neg'] or 0}"
+        if r["n"] == 0:
+            add("azbj_grp_invest_monthly", "SSS_GSP_MONTHLY", "PRE",
+                "BLOCKED: Oracle interest run for this month is not in bronze (engine not ported).", ev)
+        elif (r["neg"] or 0) == 0:
+            add("azbj_grp_invest_monthly", "EXCEPTION_UPDATE", "POST", "Use as is.", ev)
+        else:
+            add("azbj_grp_invest_monthly", "EXCEPTION_UPDATE", "PRE", "apply_exception_update() before use.", ev)
+    guarded("azbj_grp_invest_monthly", "EXCEPTION_UPDATE", invest)
+
+    # 4. system_constants: this month's rates loaded?
+    def consts(df):
+        got = {r["CHAR_VALUE"]: r["NUM_VALUE"] for r in
+               df.where((F.col("SYS_TYPE") == "GROUP") & (F.col("SYS_CODE") == "IRR_INTRIM_RATE")
+                        & F.col("CHAR_VALUE").isin(RATE_CODES))
+                 .select("CHAR_VALUE", F.col("NUM_VALUE").cast(NUM).alias("NUM_VALUE")).collect()}
+        diff = {c: (str(got.get(c)), str(rates[c])) for c in RATE_CODES
+                if got.get(c) is None or Decimal(got[c]) != Decimal(rates[c])}
+        if not diff:
+            add("azbj_system_constants", "RATE_UPDATION", "POST", "Use either; control rates table is the reference.",
+                "all five rates equal the control rates table")
+        else:
+            add("azbj_system_constants", "RATE_UPDATION", "PRE",
+                "Read rates from the control rates table, not from bronze.", f"(bronze, control) differ: {diff}")
+    guarded("azbj_system_constants", "RATE_UPDATION", consts)
+
+    # 5. upload detail: does bronze hold uploads from after the run? (full scan -- only with DEEP_CHECK = True)
+    def upload(df):
+        cut = epoch(p["RUN_DATE"]) + 86400
+        r = df.agg(F.sum((F.unix_timestamp("UPLOAD_DATE") >= cut).cast("int")).alias("u"),
+                   F.sum((F.unix_timestamp("OPUS_DATE") >= cut).cast("int")).alias("o")).first()
+        ev = f"rows after run date: by UPLOAD_DATE={r['u'] or 0}, by OPUS_DATE={r['o'] or 0}"
+        if (r["u"] or 0) == 0 and (r["o"] or 0) == 0:
+            add("azbj_grp_upload_detail", "SNAPSHOT_CUT", "POST", "Use as is.", ev)
+        else:
+            add("azbj_grp_upload_detail", "SNAPSHOT_CUT", "PRE",
+                "Bronze was loaded after the run: filter to rows at or before RUN_DATE in every step.", ev)
+    if deep:
+        guarded("azbj_grp_upload_detail", "SNAPSHOT_CUT", upload)
+
+    _replace_month(spark, "table_state", STATE_SCHEMA, vm, out)
+    return out
+
+
+def load_table_state(spark, valuation_month):
+    """For later steps: {(TABLE_NAME, ORACLE_STEP): BRONZE_STATE}."""
+    vm = parse_month(valuation_month) if isinstance(valuation_month, str) else valuation_month
+    df = try_read(spark, CONTROL["table_state"])
+    rows = df.where(F.col("VALUATION_MONTH") == F.lit(vm)).collect() if df is not None else []
+    return {(r["TABLE_NAME"], r["ORACLE_STEP"]): r["BRONZE_STATE"] for r in rows}
+
+
+# ----------------------------------------------------------------------- main
+def parse_month(txt):
+    return dt.datetime.strptime(txt, "%Y-%m").date()
+
+
+def main():
+    vm = parse_month(VALUATION_MONTH)
+    run_id = uuid.uuid4().hex[:12]
+    spark = build_spark()
+
+    def d(x):
+        return dt.date.fromisoformat(x) if x else None
+    manual = {"RUN_DATE": d(RUN_DATE), "QUARTER_START_DATE": d(QUARTER_START_DATE),
+              "GTLN_SCRIPT_FY_START": d(GTLN_SCRIPT_FY_START), "NASIR_FROM_DATE": d(NASIR_FROM_DATE),
+              "NASIR_TO_DATE": d(NASIR_TO_DATE), "MEMBER_PREV_FY_END": d(MEMBER_PREV_FY_END),
+              "ONOFF_FROM_DATE": d(ONOFF_FROM_DATE), "ONOFF_TO_DATE": d(ONOFF_TO_DATE)}
+    man_rates = {}
+    for k, v in (RATES or {}).items():
+        if k.upper() not in RATE_CODES:
+            raise ValueError(f"Unknown rate code {k!r}. Expected {RATE_CODES}.")
+        man_rates[k.upper()] = Decimal(str(v))
+
+    ora = read_oracle_log(spark, vm)
+    p = resolve_run_params(vm, manual, ora)
+    p["RUN_ID"] = run_id
+
+    # rates: mail (RUN SETTINGS) and Oracle log must agree where both exist
+    ora_rates, rates, rsrc = ora.get("RATES", {}), {}, []
+    for c in RATE_CODES:
+        a, b = man_rates.get(c), ora_rates.get(c)
+        if a is not None and b is not None and a != b:
+            raise ValueError(f"Rate {c}: RUN SETTINGS {a}, Oracle log {b}. Resolve before running.")
+        rates[c] = a if a is not None else b
+        rsrc.append("MANUAL" if a is not None else "ORACLE_LOG" if b is not None else "MISSING")
+    rate_source = "+".join(sorted(set(rsrc)))
+    missing = [c for c in RATE_CODES if rates[c] is None]
+    if missing:                                           # before anything is written
+        raise ValueError(f"No rate for {missing}. Set RATES in RUN SETTINGS (open item D: Oracle would return silently).")
+
+    # re-run guard (Oracle: return if RATE_UPDATION is already logged)
+    old = try_read(spark, CONTROL["run_params"])
+    prev = old.where(F.col("VALUATION_MONTH") == F.lit(vm)).collect() if old is not None else []
+    if prev:
+        skip = ("RUN_ID", "PARAM_SOURCES")                # values matter, not where they came from
+        before = {k: v for k, v in prev[0].asDict().items() if k not in skip}
+        after = {k: v for k, v in p.items() if k not in skip}
+        changed = {k: (before.get(k), after[k]) for k in after if before.get(k) != after[k]}
+        if changed and not REPLACE:
+            raise ValueError(f"Parameters for {vm} already exist and differ: {changed}. "
+                             "Set REPLACE = True if the change is intended.")
+
+    log_msg(spark, vm, "RATE_UPDATION",
+            "START P_PREV_FY_sTART_DATE=" + p["FY_START_DATE"].strftime("%d-%b-%y").upper()
+            + ",P_PREV_FY_END_dATE=" + p["FY_END_DATE"].strftime("%d-%b-%y").upper()
+            + "".join(f",{n}={rates[c]}" for c, n in zip(RATE_CODES, ["P_GGG_RATE", "P_gSG_RATE", "P_GLE_rATE",
+                                                                    "p_sss_rate", "p_gsp_rate"])), run_id)
+    _replace_month(spark, "run_params", PARAMS_SCHEMA, vm, [p])
+    log_msg(spark, vm, "RUN_PARAMS", "WRITTEN " + p["PARAM_SOURCES"], run_id)
+    build_rates(spark, vm, p, rates, rate_source)
+    log_msg(spark, vm, "RATE_UPDATION", "RATE UPDATION COMPLETED source=" + rate_source, run_id)
+    state = check_table_state(spark, vm, p, rates, deep=DEEP_CHECK)
+    for s_ in state:
+        log_msg(spark, vm, "TABLE_STATE", f"{s_['TABLE_NAME']} / {s_['ORACLE_STEP']}: {s_['BRONZE_STATE']} -- {s_['EVIDENCE']}",
+                run_id)
+
+    # ------------------------------------------------------------- read-out
+    print("\n================ RUN PARAMETERS ================")
+    src = json.loads(p["PARAM_SOURCES"])
+    for f in PARAMS_SCHEMA.fields:
+        if f.name not in ("PARAM_SOURCES", "RUN_ID"):
+            print(f"  {f.name:<30} {str(p.get(f.name)):<32} {src.get(f.name, '')}")
+    print("\n================ RATES ================")
+    spark.read.format(FILE_FORMAT).load(CONTROL["rates"]).where(F.col("VALUATION_MONTH") == F.lit(vm)).show(20, False)
+    print("================ BRONZE STATE ================")
+    for s_ in state:
+        print(f"  {s_['TABLE_NAME']:<26} {s_['ORACLE_STEP']:<18} {s_['BRONZE_STATE']:<14} {s_['EVIDENCE']}")
+        print(f"  {'':<26} -> {s_['ACTION']}")
+    print("\n================ DATE STORAGE (U = Oracle clock as UTC, I = IST instant, converted on read) =========")
+    for name, (conv, col) in DATE_STORAGE.items():
+        seen = None
+        if col:
+            df = try_read(spark, BRONZE[name])
+            seen = date_storage_of(df, col) if df is not None else "NOT_AVAILABLE"
+        ok = "" if (seen in (None, conv) or conv == "AUTO") else "   <-- CHANGED, review"
+        print(f"  {name:<26} declared {conv:<5} measured on {str(col):<24} {seen}{ok}")
+        log_msg(spark, vm, "DATE_STORAGE", f"{name}: declared {conv}, measured {seen} on {col}", run_id)
+    need = [s_ for s_ in state if s_["BRONZE_STATE"] in ("REVIEW", "NOT_AVAILABLE")]
+    print(f"\nStep 0 done. run_id={run_id}. Items needing attention: {len(need)}")
+    return p, state
+
+
+# ------------------------------------------------------------------- run it
+RUN_PARAMS, TABLE_STATE = main()
+
+
+
+
+"""
 Group valuation -- Step 1: everything 1_rate_config.sql -> pkg3.rate_updation starts
 =============================================================================
 Run AFTER group_step0_control.py for the same month. Replaces
@@ -79,6 +757,20 @@ BRONZE = {
     "psd":     "s3a://sn-layer/sn-layer/customer.azbj_grp_pol_serv_upld_detail/",
     "logs":    "s3a://sn-layer/sn-layer/customer.azbj_grp_valuation_logs/",
 }
+
+DATE_STORAGE = {
+    "cert":    ("I", "RISK_COVERAGE_END_DATE"),
+    "cext":    ("NONE", None),
+    "mpc":     ("U", "TERM_START_DATE"),
+    "mpe":     ("NONE", None),
+    "detail":  ("I", "UPLOAD_DATE"),
+    "summary": ("U", "UPLOAD_DATE"),
+    "consts":  ("NONE", None),                   # stored "I"; step 1 uses no date from it
+    "vmph":    ("U", "VALUATION_DATE"),
+    "pss":     ("AUTO", "PROCESS_DATE"),       # only read when the GTLN prev-FY-end is set (never in June)
+    "psd":     ("NONE", None),
+    "logs":    ("U", None),
+}
 # ============================================================================
 
 # ============================================================ shared infra
@@ -138,6 +830,40 @@ def try_read(spark, path):
         return read_tbl(spark, path)
     except Exception:                                    # noqa: BLE001  path missing / not a table
         return None
+
+def date_storage_of(df, col, sample=20000):
+    """'I', 'U' or None (not a pure-date column / empty / mixed), from the UTC time of day."""
+    tod = F.pmod(F.unix_timestamp(col), F.lit(86400))
+    rows = (df.where(F.col(col).isNotNull()).select(tod.alias("t")).limit(sample)
+              .groupBy("t").count().orderBy(F.desc("count")).collect())
+    if not rows:
+        return None
+    total = sum(r["count"] for r in rows)
+    top = rows[0]
+    if top["count"] < 0.99 * total:
+        return None
+    return {66600: "I", 0: "U"}.get(top["t"])
+
+def to_oracle_clock(df):
+    """Convention I -> U: every timestamp column becomes Oracle's own wall clock held as UTC."""
+    for f in df.schema.fields:
+        if isinstance(f.dataType, T.TimestampType):
+            df = df.withColumn(f.name, F.from_utc_timestamp(F.col(f.name), "Asia/Kolkata"))
+    return df
+
+def read_src(spark, path, conv, check_col, label=None):
+    """Read a bronze table with Oracle dates on Oracle's clock. Verifies the declared storage."""
+    df = read_tbl(spark, path)
+    seen = date_storage_of(df, check_col) if check_col else None
+    if conv == "AUTO":
+        if seen is None:
+            raise RuntimeError(f"{label or path}: cannot tell how dates are stored from {check_col}. "
+                               "Declare 'U' or 'I' in DATE_STORAGE.")
+        conv = seen
+    elif seen is not None and seen != conv:
+        raise RuntimeError(f"{label or path}: DATE_STORAGE says {conv!r} but {check_col} looks like {seen!r}. "
+                           "The bronze load changed -- review before running.")
+    return to_oracle_clock(df) if conv == "I" else df
 
 def log_msg(spark, vm, process, message, run_id=None):
     """pkg3.valuation_logs. LOG_ID = next number within the valuation month."""
@@ -517,8 +1243,12 @@ def build_gtln_member_tables(spark, p, detail, summary, cert_pre, cext, mpc, mpe
                            F.sum("TPD_PPD_PREMIUM").cast(NUM).alias("TPD_PREMIUM")))
 
     # count guard on the operator list
+    # Oracle: valuation_date > valuation date - 45. Bronze also holds this month's own row, written
+    # AFTER the run (June: the 30-JUN row carries Oracle's June result), so rows dated on or after the
+    # valuation date are excluded -- they did not exist when Oracle ran.
     lst = vmph.where((F.col("FILE_NAME") == "GTLN_MEMBER")
-                     & (F.unix_timestamp("VALUATION_DATE") > F.lit(epoch(val - dt.timedelta(days=45)))))
+                     & (F.unix_timestamp("VALUATION_DATE") > F.lit(epoch(val - dt.timedelta(days=45))))
+                     & (F.unix_timestamp("VALUATION_DATE") < F.lit(epoch(val))))
     n_list = lst.count()
     notes.append(f"azbj_grp_valuation_mph GTLN_MEMBER rows in window: {n_list}")
     if n_list == 0:
@@ -696,7 +1426,11 @@ def main():
     print(f"valuation {val}  run date {p['RUN_DATE']}  month window {m_from}..{m_to}  prev FY end (member job) "
           f"{p['GTLN_MEMBER_JOB_PREV_FY_END']}")
 
-    rd = lambda k: read_tbl(spark, BRONZE[k])                       # noqa: E731
+    def rd(k):
+        conv, col = DATE_STORAGE[k]
+        if conv == "NONE":
+            return read_tbl(spark, BRONZE[k])
+        return read_src(spark, BRONZE[k], conv, col, k)
     mpc, mpe, consts, summary, vmph = rd("mpc"), rd("mpe"), rd("consts"), rd("summary"), rd("vmph")
     mpc, mpe, summary = mpc.cache(), mpe.cache(), summary.cache()
 
@@ -718,14 +1452,10 @@ def main():
     need = (mpe.where(F.col("SCHEME_TYPE").isin("GSSK", "GCPL", "GSJS", "GSJO", "PMJJ")).select("MASTER_POLICY_NO")
             .union(mpc.where(F.col("SCHEME_TYPE").isin("GSSK", "GTLN")).select("MASTER_POLICY_NO"))
             .union(gtln_list).union(morat).where(F.col("MASTER_POLICY_NO").isNotNull()).distinct())
-    with S("stage certificate (needed schemes, needed columns)") as st:
-        cert = stage_out(rd("cert").select(*CERT_COLS).join(F.broadcast(need), "MASTER_POLICY_NO", "left_semi"),
-                            "step1_cert")
-        st.rows = count(cert)
-    with S("stage certificate extn") as st:
-        cext = stage_out(rd("cext").select(*CEXT_COLS).join(F.broadcast(need), "MASTER_POLICY_NO", "left_semi"),
-                            "step1_cext")
-        st.rows = count(cext)
+    # Certificate and its extension are NOT staged: each table below reads only the few columns
+    # and schemes it needs (bronze is columnar), which is cheaper than writing a 30-column copy.
+    cert = rd("cert").select(*CERT_COLS).join(F.broadcast(need), "MASTER_POLICY_NO", "left_semi")
+    cext = rd("cext").select(*CEXT_COLS).join(F.broadcast(need), "MASTER_POLICY_NO", "left_semi")
     with S("stage upload detail (valuation month, accepted statuses)") as st:
         det = rd("detail").select(*DETAIL_COLS)
         dm = det.where(ts_between("OPUS_DATE", m_from, m_to) & F.col("RECORD_STATUS").isin(*ACCEPTED))
@@ -783,7 +1513,6 @@ def main():
 
 if __name__ == "__main__":
     main()
-	
 
 
 
@@ -936,3 +1665,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
