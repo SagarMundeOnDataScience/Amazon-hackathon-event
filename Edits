@@ -1,101 +1,103 @@
-"""
-Group valuation -- date-storage probe (read-only, one notebook cell)
-
-Why: step-1 validation showed (a) GTLN reserves / outstanding days short by
-~0.16% with fractional day totals where Oracle's are whole numbers, and
-(b) moratorium_data1, group_summary_temp_upld, group_summary_deletion all EMPTY.
-Both point at how Oracle DATEs are stored in each bronze table:
-  convention U: Oracle wall clock stored as UTC      -> pure dates at 00:00:00 UTC
-  convention I: true instant, Oracle clock = IST     -> pure dates at 18:30:00 UTC (previous day)
-Our code assumed U everywhere. This probe measures each table/column, and
-tests the detail<->summary UPLOAD_DATE join both ways.
-Nothing is written.
-"""
-import getpass
-
-from pyspark.sql import SparkSession
+# =============================================================================
+#  UL file -- merge the part files into ONE .TXT, server-side (boto3 UploadPartCopy)
+#  Run AFTER the file-gen cell has written the part files.
+#  No bytes pass through the notebook: S3 stitches the parts together itself.
+#  Parts are NOT deleted; remove the folder yourself once the file is checked.
+# =============================================================================
+import re
+import boto3
+from botocore.config import Config
 from pyspark.sql import functions as F
 
-S3_ACCESS_KEY = ""
-S3_SECRET_KEY = ""
-S3_ENDPOINT = "10.3.6.81"
-SCHEME = "0363849026"          # the GTLN scheme that differs
-
-P = {
-    "cert":    "s3a://sn-layer/customer.azbj_certificate_policy/",
-    "detail":  "s3a://sn-layer/azbj_grp_upload_detail/",
-    "summary": "s3a://sn-layer/sn-layer/customer.azbj_grp_upload_summary/",
-    "consts":  "s3a://sn-layer/sn-layer/customer.azbj_system_constants/",
-    "vmph":    "s3a://sn-layer/sn-layer/customer.azbj_grp_valuation_mph/",
-    "logs":    "s3a://sn-layer/sn-layer/customer.azbj_grp_valuation_logs/",
-    "mpc":     "s3a://sn-layer/sn-layer/customer.azbj_master_policy_contract/",
-}
+PARTS_DIR  = "s3a://gold/Valuation/June_Run/Gold/June26/filegen/UL/VAL_UL_JUN2026_oracle"
+FINAL_FILE = "s3a://gold/Valuation/June_Run/Gold/June26/filegen/UL/VAL_UL_JUN2026.TXT"
+EXPECTED_RECORDS = 11_155_236
+MIN_PART = 5 * 1024 * 1024          # S3 rule: every part except the last >= 5 MB
 
 
-def spark_session():
-    s = SparkSession.getActiveSession()
-    if s is None:
-        s = (SparkSession.builder.appName("Group_probe_dates")
-             .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
-             .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
-             .config("spark.hadoop.fs.s3a.access.key", S3_ACCESS_KEY or getpass.getpass("S3 access key: "))
-             .config("spark.hadoop.fs.s3a.secret.key", S3_SECRET_KEY or getpass.getpass("S3 secret key: "))
-             .config("spark.hadoop.fs.s3a.endpoint", S3_ENDPOINT)
-             .config("spark.hadoop.fs.s3a.path.style.access", "true")
-             .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
-             .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
-             .getOrCreate())
-    s.conf.set("spark.sql.session.timeZone", "Asia/Kolkata")
-    return s
+def split_s3(uri):
+    b, _, k = re.sub(r"^s3a?://", "", uri).partition("/")
+    return b, re.sub(r"/{2,}", "/", k).strip("/")
 
 
-spark = spark_session()
-rd = lambda k: spark.read.format("delta").load(P[k])                       # noqa: E731
-tod = lambda c: F.format_string("%02d:%02d:%02d", (F.pmod(F.unix_timestamp(c), 86400) / 3600).cast("int"),   # noqa: E731
-                                (F.pmod(F.unix_timestamp(c), 3600) / 60).cast("int"), F.pmod(F.unix_timestamp(c), 60))
+def s3_client_from_spark(spark):
+    """Same endpoint and keys the Spark session already uses -- nothing hardcoded."""
+    h = spark._jsc.hadoopConfiguration()
+    endpoint = h.get("fs.s3a.endpoint")
+    ssl = (h.get("fs.s3a.connection.ssl.enabled") or "true") == "true"
+    if not endpoint.startswith("http"):
+        endpoint = ("https://" if ssl else "http://") + endpoint
+    return boto3.client(
+        "s3", endpoint_url=endpoint,
+        aws_access_key_id=h.get("fs.s3a.access.key"),
+        aws_secret_access_key=h.get("fs.s3a.secret.key"),
+        region_name="us-east-1",
+        config=Config(s3={"addressing_style": "path"},
+                      retries={"max_attempts": 10, "mode": "standard"}))
 
 
-def time_of_day(df, col, label):
-    print(f"\n--- {label}.{col}: UTC time of day, top 5  (00:00:00 = convention U, 18:30:00 = convention I)")
-    (df.where(F.col(col).isNotNull()).select(tod(col).alias("utc_time_of_day"))
-       .groupBy("utc_time_of_day").count().orderBy(F.desc("count")).show(5, False))
+def list_parts(s3, bucket, prefix):
+    parts = []
+    for page in s3.get_paginator("list_objects_v2").paginate(
+            Bucket=bucket, Prefix=prefix + "/"):
+        for o in page.get("Contents", []):
+            name = o["Key"].rsplit("/", 1)[-1]
+            if name.startswith("part-") and o["Size"] > 0:
+                parts.append((o["Key"], o["Size"]))
+    return sorted(parts)
 
 
-# 1. time-of-day per table/column
-cert_s = rd("cert").where(F.col("MASTER_POLICY_NO") == SCHEME)
-time_of_day(cert_s, "RISK_COVERAGE_END_DATE", f"certificate[{SCHEME}]")
-time_of_day(cert_s, "MEMBER_DOJ", f"certificate[{SCHEME}]")
-det = rd("detail")
-time_of_day(det.sample(0.001, seed=1), "OPUS_DATE", "upload_detail (0.1% sample)")
-time_of_day(det.sample(0.001, seed=1), "UPLOAD_DATE", "upload_detail (0.1% sample)")
-summ = rd("summary")
-time_of_day(summ, "UPLOAD_DATE", "upload_summary")
-time_of_day(rd("vmph"), "VALUATION_DATE", "valuation_mph")
-time_of_day(rd("consts").where(F.col("SYS_CODE") == "IRR_INTRIM_RATE"), "START_DATE", "system_constants")
-time_of_day(rd("logs"), "CREATION_DATE", "valuation_logs")
-time_of_day(rd("mpc"), "TERM_START_DATE", "master_policy_contract")
+def merge_parts(s3, parts_dir, final_file):
+    bucket, prefix = split_s3(parts_dir)
+    fbucket, fkey = split_s3(final_file)
+    if bucket != fbucket:
+        raise ValueError("parts and final file must be in the same bucket")
 
-# 2. June upload detail: how many rows, by status, under both conventions
-print("\n--- upload_detail rows with OPUS_DATE in June 2026")
-e = F.unix_timestamp("OPUS_DATE")
-U = (e >= F.lit(1780272000)) & (e <= F.lit(1782777600))                  # 2026-06-01 .. 2026-06-30 00:00 UTC
-I = (e >= F.lit(1780272000 - 19800)) & (e <= F.lit(1782777600 - 19800))  # same dates, IST midnight
-det.select(F.sum(U.cast("long")).alias("conv_U"), F.sum(I.cast("long")).alias("conv_I"),
-           F.max("OPUS_DATE").alias("max_opus_date"), F.max("UPLOAD_DATE").alias("max_upload_date")).show(1, False)
-det.where(U | I).groupBy("RECORD_STATUS", "UPLOAD_TYPE").count().orderBy(F.desc("count")).show(30, False)
+    parts = list_parts(s3, bucket, prefix)
+    total = sum(sz for _, sz in parts)
+    print(f"part files: {len(parts)}   total bytes: {total:,}")
+    if not parts:
+        raise RuntimeError(f"no part files under {parts_dir}")
+    small = [k for k, sz in parts[:-1] if sz < MIN_PART]
+    if small:
+        raise RuntimeError(f"{len(small)} part(s) under 5 MB, e.g. {small[0]} -- "
+                           "lower N_PARTS in the file-gen cell and rerun it")
 
-# 3. detail <-> summary join on (scheme, upload_date, type): exact vs shifted
-print("\n--- June detail rows that find their upload_summary row")
-dj = det.where(U | I).select("MASTER_POLICY_NO", "UPLOAD_TYPE", F.unix_timestamp("UPLOAD_DATE").alias("e"))
-sk = summ.select("MASTER_POLICY_NO", "UPLOAD_TYPE", F.unix_timestamp("UPLOAD_DATE").alias("e")).distinct()
-for label, shift in [("exact", 0), ("summary +5:30", 19800), ("summary -5:30", -19800)]:
-    n = dj.join(sk.withColumn("e", F.col("e") + shift), ["MASTER_POLICY_NO", "UPLOAD_TYPE", "e"], "left_semi").count()
-    print(f"   {label:<16} {n:,} of {dj.count():,}")
+    upload_id = s3.create_multipart_upload(Bucket=bucket, Key=fkey)["UploadId"]
+    try:
+        etags = []
+        for i, (key, _sz) in enumerate(parts, 1):
+            r = s3.upload_part_copy(Bucket=bucket, Key=fkey, UploadId=upload_id,
+                                    PartNumber=i,
+                                    CopySource={"Bucket": bucket, "Key": key})
+            etags.append({"PartNumber": i, "ETag": r["CopyPartResult"]["ETag"]})
+            if i % 10 == 0 or i == len(parts):
+                print(f"  copied {i}/{len(parts)}")
+        s3.complete_multipart_upload(Bucket=bucket, Key=fkey, UploadId=upload_id,
+                                     MultipartUpload={"Parts": etags})
+    except Exception:
+        s3.abort_multipart_upload(Bucket=bucket, Key=fkey, UploadId=upload_id)
+        raise
 
-# 4. the operator list: GTLN_MEMBER rows dated after 2026-05-01
-print("\n--- azbj_grp_valuation_mph GTLN_MEMBER rows after 2026-05-01 (with UTC time)")
-(rd("vmph").where((F.col("FILE_NAME") == "GTLN_MEMBER") & (F.col("VALUATION_DATE") >= F.lit("2026-05-01")))
-   .select("MASTER_POLICY_NO", "VALUATION_DATE", tod("VALUATION_DATE").alias("utc_tod"), "NO_OF_MEMBERS", "RESERVES",
-           *[c for c in rd("vmph").columns if c not in ("MASTER_POLICY_NO", "VALUATION_DATE", "NO_OF_MEMBERS",
-                                                       "RESERVES", "SCHEME_TYPE", "FILE_NAME")])
-   .orderBy("MASTER_POLICY_NO", "VALUATION_DATE").show(50, False))
+    final_size = s3.head_object(Bucket=bucket, Key=fkey)["ContentLength"]
+    print(f"\nfinal file : {final_file}")
+    print(f"bytes      : {final_size:,}   (parts total {total:,})  "
+          f"{'OK' if final_size == total else '*** MISMATCH ***'}")
+    if final_size != total:
+        raise RuntimeError("merged size differs from the sum of the parts")
+    return final_size
+
+
+# ---- run ---------------------------------------------------------------------
+s3 = s3_client_from_spark(spark)
+merge_parts(s3, PARTS_DIR, FINAL_FILE)
+
+# ---- verify the merged file with Spark ----------------------------------------
+back = spark.read.text(FINAL_FILE)
+n = back.count()
+print(f"records    : {n:,}   (expect {EXPECTED_RECORDS:,})  "
+      f"{'OK' if n == EXPECTED_RECORDS else '*** MISMATCH ***'}")
+(back.select(F.size(F.split(F.regexp_replace("value", "\r$", ""), ",", -1)).alias("n_fields"))
+     .groupBy("n_fields").count().show())       # must be one row: 339
+crlf = back.filter(~F.col("value").endswith("\r")).count()
+print(f"lines without CRLF: {crlf}   (expect 0)")
