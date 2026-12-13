@@ -1,0 +1,2190 @@
+"""
+Group valuation -- Step 5 (GTLN / PMJJ): 5_GTLN complete (data1-data5, data7)
+=============================================================================
+Run order (sequence note): 5_GTLN data1 -> data2 -> data3 -> data4 -> data5 -> data7, then scripts 01..08,
+each finished before the next. Built: all of 5_GTLN -> certificate_data, mph_data. Next: script 5_GTLN_01 (MPH_DATA_CHECK).
+(data6 / data6_1 are not called by 5_GTLN.sql and did not run in June -- not built.)
+
+Oracle: 5_GTLN.sql block 1 -> azbj_valuation_group_pkg3.gtln_MPH_Data1(50)  (June: 08:57, 50 jobs)
+
+  For every master-contract row with SCHEME_TYPE IN ('GTLN','PMJJ') AND OPUS_FLAG = 'GROUP':
+    one certificate_data row = totals over that scheme's certificate members with POLICY_STATUS IN ('N','R'):
+      SUM of 7 sums assured, COUNT(1) members, SUM of 3 premiums, ROUND(AVG(AGE), 2)
+  Rider premiums (CI_PREMIUM, TI_PREMIUM, TI_RIDER_PREM, CI_RIDER_PREM) are not inserted -> NULL here;
+  gtln_mph_data2 fills them for rider schemes.
+
+Dates: data1 uses NO date at all. The valuation month, run id and valuation date come from step 0's
+run_params; the valuation date is used only by the cross-check at the end.
+
+How to run (JupyterHub): run step 0 for the month first, paste this whole file into one cell, check RUN
+SETTINGS, run. Nothing is read from environment variables or the command line.
+
+Oracle behaviours reproduced
+  - A scheme listed twice in the master contract gets two identical rows (the loop inserts per listing).
+  - A scheme with no active member gets no row.
+  - AVERAGE_AGE: exact average rounded half-up to 2 dp (Spark's own AVG on a decimal rounds to 4 dp first,
+    which can differ from Oracle at the 2nd decimal -- not used).
+  - SUM of an all-NULL column is NULL; COUNT(1) counts members.
+  - Certificate as at 08:57 (before the 14:10 moratorium update), via step 0's state flag.
+Not reproduced: MOD1 (ROWNUM job bucket) is not a column of certificate_data and is dropped.
+data2 (5_GTLN.sql block 2 -> gtln_MPH_Data2(50), June 09:19):
+  1. mph_data = certificate_data x master contract x master extension (comma join: duplicates multiply,
+     missing master rows drop the scheme). Adds agent, scheme type, bond type, city, holder, MPH DOC,
+     term start, premium frequency. All later columns NULL.
+  2. Rider schemes (extension scheme type GTLN/PMJJ, any of 4 rider flags 'Y', master contract OPUS_FLAG
+     'GROUP'): CI_PREMIUM, TI_PREMIUM, TI_RIDER_PREM, CI_RIDER_PREM = sums over active members of the
+     certificate extension. Every other scheme keeps them NULL.
+  MOD1 (ROWNUM job bucket) is left NULL: not reproducible.
+data3 (5_GTLN.sql block 3 -> gtln_MPH_Data3(50, last FY end), June 09:32, FY end 31-MAR-26 per its log):
+  GPW from azbj_grp_premium_details with ACCOUNTING_DATE > FY end (run_params PREV_FY_END_DATE, checked
+  against Oracle's own log line): NB, RB, ARNB, ARRB, MA per type; CHNGSA / CHNGDOB per batch split first
+  year / renewal through az_vt_postings (NOT YET IN BRONZE -- those columns and GPW_PREMIUM_FY stay NULL for
+  affected schemes, rerun when it arrives); GPW_MD from azbj_grp_acc_ext. Oracle bugs kept: the first
+  premium term has no NVL; CHNGDOB renewal never filled.
+data4 (5_GTLN.sql block 4 -> gtln_MPH_Data4(50, last FY end), June log FY end 31-MAR-26):
+  REVERSAL_AMOUNT = NVL(SUM(BASIC_LIFE_COVER_PREMIUM),0) from azbj_grp_premium_details, UPLOAD_TYPE 'REVERSAL',
+  EFFECTIVE_DATE > FY end (run_params, checked against Oracle's log). Every scheme gets a value (0 if none).
+data5 (block 5 -> gtln_MPH_Data5(50, valuation date), June log 30-JUN-26): reserves over active members with
+  a cover end date: dur = cover end + 1 - valuation date; dur > 0 -> dur * premium / 365.25 (basic, CI rider,
+  TPD, TI rider, CI rider), summed per scheme. RESERVES rounded to 2 dp, the others exact to 10 dp (Oracle keeps
+  ~38 digits). FUP_BLANK_COUNT = active members with no cover end date. Rider premiums: one extension row per
+  member, else 0 (SELECT INTO / WHEN OTHERS).
+data7 (block 6 -> gtln_MPH_Data7(50)): agent, city, holder, term start, channel (master contract) and vertical
+  (extension) refreshed; POLICY_BOND_TYPE becomes NULL (Oracle bug: unassigned variable); a scheme without
+  exactly one master row stops the run, as Oracle's block fails; AVERAGE_OUTSTANDING_PERIOD = ROUND(total /
+  members, 2); RELIANCE_MASTER_POLICY_NO = main master policy (NULL if over 10 bytes); NO_OF_DEATHS /
+  CLAIM_SUMASSURED from closed members with an accounted claim in azbj_gtl_clm_info (NOT YET IN BRONZE).
+Certificate as at 08:57-09:51 (before the 14:10 moratorium update) for every part.
+Check: no Oracle copy of certificate_data exists. NO_OF_MEMBERS is cross-checked against
+azbj_grp_valuation_mph rows for the valuation date where a scheme matches (written after the run).
+"""
+import calendar
+import datetime as dt
+import getpass
+import time
+from decimal import Decimal, ROUND_HALF_UP, localcontext
+
+from pyspark.sql import SparkSession, Window
+from pyspark.sql import functions as F
+from pyspark.sql import types as T
+
+# ============================================================== RUN SETTINGS
+VALUATION_MONTH = "2026-06"          # YYYY-MM, must already be in step 0's run_params
+OUT_BASE = "s3a://sn-layer/silver/group_valuation/"   # same as steps 0 and 1
+FILE_FORMAT = "delta"
+STAGING = OUT_BASE + "staging/"
+S3_ACCESS_KEY = ""                   # leave blank: prompted, or the notebook's session is reused
+S3_SECRET_KEY = ""
+S3_ENDPOINT = "10.3.6.81"
+
+BRONZE = {
+    "cert": "s3a://sn-layer/customer.azbj_certificate_policy/",
+    "mpc":  "s3a://sn-layer/sn-layer/customer.azbj_master_policy_contract/",
+    "vmph": "s3a://sn-layer/sn-layer/customer.azbj_grp_valuation_mph/",
+    "mpe":  "s3a://sn-layer/sn-layer/customer.azbj_master_policy_extn/",
+    "cext": "s3a://sn-layer/customer.azbj_certificate_policy_extn/",
+    "prem": "s3a://sn-layer/customer.azbj_grp_premium_details/",
+    "accext": "s3a://sn-layer/sn-layer/customer.azbj_grp_acc_ext/",
+    "postings": "s3a://sn-layer/az_vt_postings/",            # NOT YET IN BRONZE -- CONFIRM the path when loaded
+    "categories": "s3a://sn-layer/ac_v_account_categories/",
+    "logs": "s3a://sn-layer/sn-layer/customer.azbj_grp_valuation_logs/",
+    "clm": "s3a://sn-layer/sn-layer/customer.azbj_gtl_clm_info/",   # NOT YET IN BRONZE -- CONFIRM the path when loaded
+}
+DATE_STORAGE = {                     # (storage, column used to verify it) -- see claude/group_date_storage.md
+    "cert": ("I", "RISK_COVERAGE_END_DATE"),
+    "mpc":  ("U", "TERM_START_DATE"),
+    "vmph": ("U", "VALUATION_DATE"),
+    "mpe":  ("NONE", None),          # no date column used
+    "cext": ("NONE", None),          # no date column used
+    "prem": ("AUTO", "ACCOUNTING_DATE"),     # not yet measured: detected on every run, stops if unclear;
+                                             # EFFECTIVE_DATE (data4) is converted the same way
+    "accext": ("AUTO", "EFFECTIVE_DATE"),    # not yet measured: detected on every run, stops if unclear
+}
+# ============================================================================
+
+# ============================================================ shared infra
+# (same code as group_step0_control.py / group_step1_rate_config.py -- copied because the
+#  notebook cannot import other files)
+CONTROL = {
+    "run_params":  OUT_BASE + "control/run_params/",
+    "rates":       OUT_BASE + "control/rates/",
+    "logs":        OUT_BASE + "control/logs/",
+    "table_state": OUT_BASE + "control/table_state/",
+}
+
+NUM = T.DecimalType(38, 10)
+
+LOGS_SCHEMA = T.StructType([
+    T.StructField("VALUATION_MONTH", T.DateType()), T.StructField("LOG_ID", T.LongType()),
+    T.StructField("LOG_MESSAGE", T.StringType()), T.StructField("PROCESS_NAME", T.StringType()),
+    T.StructField("RUN_ID", T.StringType()),
+])
+
+def build_spark(app="Group_step0_control"):
+    """Reuses the notebook's session if one exists; sets the time zone either way."""
+    active = SparkSession.getActiveSession()
+    if active is not None:
+        active.conf.set("spark.sql.session.timeZone", "Asia/Kolkata")   # pitfalls A1
+        return active
+    b = SparkSession.builder.appName(app).config("spark.sql.session.timeZone", "Asia/Kolkata")
+    if FILE_FORMAT == "delta":
+        access = S3_ACCESS_KEY or getpass.getpass("S3 access key: ")
+        secret = S3_SECRET_KEY or getpass.getpass("S3 secret key: ")
+        b = (b.config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+              .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+              .config("spark.hadoop.fs.s3a.access.key", access)
+              .config("spark.hadoop.fs.s3a.secret.key", secret)
+              .config("spark.hadoop.fs.s3a.endpoint", S3_ENDPOINT)
+              .config("spark.hadoop.fs.s3a.path.style.access", "true")
+              .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
+              .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem"))
+    spark = b.getOrCreate()
+    spark.conf.set("spark.sql.session.timeZone", "Asia/Kolkata")   # pitfalls A1
+    return spark
+
+def read_tbl(spark, path):
+    """Source-read boundary: '' -> NULL on strings and nothing else. Never trim."""
+    df = spark.read.format(FILE_FORMAT).load(path)
+    for f in df.schema.fields:
+        if isinstance(f.dataType, T.StringType):
+            df = df.withColumn(f.name, F.when(F.col(f.name) == "", F.lit(None)).otherwise(F.col(f.name)))
+    return df
+
+def try_read(spark, path):
+    """None when the table is not there yet -- callers record NOT_AVAILABLE."""
+    try:
+        return read_tbl(spark, path)
+    except Exception:                                    # noqa: BLE001  path missing / not a table
+        return None
+
+def date_storage_of(df, col, sample=20000):
+    """'I', 'U' or None (not a pure-date column / empty / mixed), from the UTC time of day."""
+    tod = F.pmod(F.unix_timestamp(col), F.lit(86400))
+    rows = (df.where(F.col(col).isNotNull()).select(tod.alias("t")).limit(sample)
+              .groupBy("t").count().orderBy(F.desc("count")).collect())
+    if not rows:
+        return None
+    total = sum(r["count"] for r in rows)
+    top = rows[0]
+    if top["count"] < 0.99 * total:
+        return None
+    return {66600: "I", 0: "U"}.get(top["t"])
+
+def to_oracle_clock(df):
+    """Convention I -> U: every timestamp column becomes Oracle's own wall clock held as UTC."""
+    for f in df.schema.fields:
+        if isinstance(f.dataType, T.TimestampType):
+            df = df.withColumn(f.name, F.from_utc_timestamp(F.col(f.name), "Asia/Kolkata"))
+    return df
+
+def read_src(spark, path, conv, check_col, label=None):
+    """Read a bronze table with Oracle dates on Oracle's clock. Verifies the declared storage."""
+    df = read_tbl(spark, path)
+    seen = date_storage_of(df, check_col) if check_col else None
+    if conv == "AUTO":
+        if seen is None:
+            raise RuntimeError(f"{label or path}: cannot tell how dates are stored from {check_col}. "
+                               "Declare 'U' or 'I' in DATE_STORAGE.")
+        conv = seen
+    elif seen is not None and seen != conv:
+        raise RuntimeError(f"{label or path}: DATE_STORAGE says {conv!r} but {check_col} looks like {seen!r}. "
+                           "The bronze load changed -- review before running.")
+    return to_oracle_clock(df) if conv == "I" else df
+
+def log_msg(spark, vm, process, message, run_id=None):
+    """pkg3.valuation_logs. LOG_ID = next number within the valuation month."""
+    old = try_read(spark, CONTROL["logs"])
+    nxt = 1
+    if old is not None:
+        m = old.where(F.col("VALUATION_MONTH") == F.lit(vm)).agg(F.max("LOG_ID")).first()[0]
+        nxt = (m or 0) + 1
+    (spark.createDataFrame([(vm, nxt, str(message)[:4000], process, run_id)], LOGS_SCHEMA)
+          .withColumn("CREATION_DATE", F.current_timestamp())
+          .write.format(FILE_FORMAT).mode("append").save(CONTROL["logs"]))
+    print(f"[log {nxt}] {process}: {message}")
+
+def parse_month(txt):
+    return dt.datetime.strptime(txt, "%Y-%m").date()
+
+def load_run_params(spark, valuation_month):
+    """For later steps. valuation_month: date (first of month) or 'YYYY-MM'. Returns a dict of dates."""
+    vm = parse_month(valuation_month) if isinstance(valuation_month, str) else valuation_month
+    df = try_read(spark, CONTROL["run_params"])
+    rows = df.where(F.col("VALUATION_MONTH") == F.lit(vm)).collect() if df is not None else []
+    if len(rows) != 1:
+        raise RuntimeError(f"run_params has {len(rows)} rows for {vm}. Run group_step0_control.py first.")
+    return rows[0].asDict()
+
+def load_table_state(spark, valuation_month):
+    """For later steps: {(TABLE_NAME, ORACLE_STEP): BRONZE_STATE}."""
+    vm = parse_month(valuation_month) if isinstance(valuation_month, str) else valuation_month
+    df = try_read(spark, CONTROL["table_state"])
+    rows = df.where(F.col("VALUATION_MONTH") == F.lit(vm)).collect() if df is not None else []
+    return {(r["TABLE_NAME"], r["ORACLE_STEP"]): r["BRONZE_STATE"] for r in rows}
+
+def epoch(d):
+    if isinstance(d, dt.datetime):
+        return calendar.timegm(d.timetuple())
+    return calendar.timegm((d.year, d.month, d.day, 0, 0, 0))
+
+class Stage:
+    """with Stage(spark, vm, "STEP1", "build moratorium_data1") as st: ...; st.rows = n"""
+
+    def __init__(self, spark, vm, process, what, run_id=None):
+        self.spark, self.vm, self.process, self.what, self.run_id = spark, vm, process, what, run_id
+        self.rows = None
+        self.note = ""
+
+    def __enter__(self):
+        self.t0 = time.time()
+        print(f"[{time.strftime('%H:%M:%S')}] {self.process} | START {self.what}", flush=True)
+        return self
+
+    def __exit__(self, et, ev, tb):
+        secs = time.time() - self.t0
+        status = "FAILED " + type(ev).__name__ + ": " + str(ev)[:300] if et else "END"
+        msg = f"{status} {self.what} elapsed={secs:,.1f}s" + \
+              (f" rows={self.rows:,}" if self.rows is not None else "") + (f" {self.note}" if self.note else "")
+        print(f"[{time.strftime('%H:%M:%S')}] {self.process} | {msg}", flush=True)
+        try:
+            log_msg(self.spark, self.vm, self.process, msg, self.run_id)
+        except Exception as e:                       # noqa: BLE001  logging must never mask the real error
+            print("  (could not write log row:", e, ")")
+        return False
+
+def write_out(df, name, schema_cols=None):
+    """Final output: one write, columns in the given order."""
+    if schema_cols:
+        df = df.select(*schema_cols)
+    (df.write.format(FILE_FORMAT).mode("overwrite").option("overwriteSchema", "true")
+       .save(OUT_BASE + name + "/"))
+    return df.sparkSession.read.format(FILE_FORMAT).load(OUT_BASE + name + "/")
+
+def cert_for_pre_moratorium_jobs(cert, state):
+    """Certificate as Oracle saw it before 14:10, driven by step 0's flag."""
+    s = state.get(("azbj_certificate_policy", "MORATORIUM_UPDATE"))
+    if s == "PRE":
+        return cert
+    if s != "POST":
+        raise RuntimeError(f"azbj_certificate_policy moratorium state is {s!r}. Run step 0 / review before step 1.")
+    marked = F.col("ADD_INSRD_RELATION") == "ABC"
+    return (cert.withColumn("BASIC_LIFE_COVER_PREMIUM",
+                            F.when(marked, F.col("ACCRUED_GRATUITY")).otherwise(F.col("BASIC_LIFE_COVER_PREMIUM")))
+                .withColumn("LOAN_TENURE", F.when(marked, F.col("ACCRUED_LIABILITY")).otherwise(F.col("LOAN_TENURE")))
+                .withColumn("RISK_COVERAGE_END_DATE",
+                            F.when(marked, F.col("MEDICAL_SUB_DATE")).otherwise(F.col("RISK_COVERAGE_END_DATE"))))
+
+def stage_out(df, name):
+    """Materialise a reused intermediate once, then read it back (cuts lineage, no recompute)."""
+    (df.write.format(FILE_FORMAT).mode("overwrite").option("overwriteSchema", "true")
+       .save(STAGING + name + "/"))
+    return df.sparkSession.read.format(FILE_FORMAT).load(STAGING + name + "/")
+
+def _exact_div(num, den, dp):
+    if num is None or den is None:
+        return None
+    if den == 0:
+        raise ZeroDivisionError("ORA-01476 divisor is equal to zero")
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return (Decimal(num) / Decimal(den)).quantize(Decimal(1).scaleb(-dp), rounding=ROUND_HALF_UP)
+
+def exact_div(num_col, den, dp=10):
+    """Exact num/den rounded half-up to dp places. Used ONLY on aggregated (small) frames."""
+    f = F.udf(lambda n, d: _exact_div(n, d, dp), NUM)
+    return f(num_col, den if not isinstance(den, (int, Decimal)) else F.lit(den).cast(NUM))
+
+
+# ============================================================ step 5 / data1
+PROCESS = "STEP5"
+CERT_COLS_D1 = ["MASTER_POLICY_NO", "MEMBER_CODE", "POLICY_STATUS", "AGE", "BASIC_SA_GRANTED", "ADB_SA_GRANTED", "TPD_PPD_SA_GRANTED",
+                "TI_SA", "CI_SA", "TI_RIDER_SA", "CI_RIDER_SA", "BASIC_LIFE_COVER_PREMIUM", "ADB_PREMIUM",
+                "TPD_PPD_COVER_PREMIUM", "LOAN_TENURE", "RISK_COVERAGE_END_DATE",
+                "ADD_INSRD_RELATION", "ACCRUED_GRATUITY", "ACCRUED_LIABILITY", "MEDICAL_SUB_DATE"]
+# certificate_data, column order of Oracle's CREATE TABLE ... AS SELECT
+CERTIFICATE_DATA_COLS = ["SYSTEM_MPH_NO", "BASIC_SUM_INSURED", "ACCIDENTAL_DEATH_BENEFIT", "ACCIDENTAL_TPD_PPD",
+                         "TI_SUM_ASSURED", "CI_SUM_ASSURED", "NO_OF_MEMBERS", "PREMIUM_BASE_RIDER", "PREMIUM_ADB",
+                         "PREMIUM_TPD_PPD", "AVERAGE_AGE", "CI_PREMIUM", "TI_PREMIUM", "TI_RIDER_SA", "TI_RIDER_PREM",
+                         "CI_RIDER_SA", "CI_RIDER_PREM"]
+
+
+def _round_avg(total, n):
+    """ROUND(AVG(x), 2): exact average, half-up at 2 dp. AVG over no non-NULL value is NULL."""
+    if total is None or not n:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return (Decimal(total) / Decimal(n)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+round_avg = F.udf(_round_avg, NUM)
+
+
+def gtln_driver(mpc):
+    """FOR jk IN (SELECT master_policy_no FROM azbj_master_policy_contract
+                  WHERE scheme_type IN ('GTLN','PMJJ') AND opus_flag = 'GROUP')
+    One row per master-contract row: a scheme listed twice is inserted twice."""
+    return (mpc.where(F.col("SCHEME_TYPE").isin("GTLN", "PMJJ") & (F.col("OPUS_FLAG") == "GROUP"))
+               .select("MASTER_POLICY_NO"))
+
+
+def build_certificate_data(cert_pre, driver):
+    """pkg3.gtln_mph_data1: per driver row,
+         INSERT INTO certificate_data (...) SELECT master_policy_no, SUM(...), COUNT(1), ROUND(AVG(age),2), ...
+         FROM azbj_certificate_policy WHERE master_policy_no = jk.master_policy_no AND policy_status IN ('N','R')
+         GROUP BY master_policy_no
+    No active member -> the GROUP BY returns no row -> nothing inserted.
+    CI_PREMIUM, TI_PREMIUM, TI_RIDER_PREM, CI_RIDER_PREM are not in the INSERT list -> NULL."""
+    keys = driver.where(F.col("MASTER_POLICY_NO").isNotNull()).distinct()
+    agg = (cert_pre.where(F.col("POLICY_STATUS").isin("N", "R"))
+                   .join(F.broadcast(keys), "MASTER_POLICY_NO", "left_semi")
+                   .groupBy("MASTER_POLICY_NO")
+                   .agg(F.sum("BASIC_SA_GRANTED").alias("BASIC_SUM_INSURED"),
+                        F.sum("ADB_SA_GRANTED").alias("ACCIDENTAL_DEATH_BENEFIT"),
+                        F.sum("TPD_PPD_SA_GRANTED").alias("ACCIDENTAL_TPD_PPD"),
+                        F.sum("TI_SA").alias("TI_SUM_ASSURED"),
+                        F.sum("CI_SA").alias("CI_SUM_ASSURED"),
+                        F.count(F.lit(1)).alias("NO_OF_MEMBERS"),
+                        F.sum("BASIC_LIFE_COVER_PREMIUM").alias("PREMIUM_BASE_RIDER"),
+                        F.sum("ADB_PREMIUM").alias("PREMIUM_ADB"),
+                        F.sum("TPD_PPD_COVER_PREMIUM").alias("PREMIUM_TPD_PPD"),
+                        F.sum("AGE").alias("_age_sum"), F.count("AGE").alias("_age_n"),
+                        F.sum("TI_RIDER_SA").alias("TI_RIDER_SA"),
+                        F.sum("CI_RIDER_SA").alias("CI_RIDER_SA")))
+    out = (driver.where(F.col("MASTER_POLICY_NO").isNotNull())
+                 .join(agg, "MASTER_POLICY_NO")                       # inner: driver multiplicity kept
+                 .withColumnRenamed("MASTER_POLICY_NO", "SYSTEM_MPH_NO")
+                 .withColumn("AVERAGE_AGE", round_avg(F.col("_age_sum").cast(NUM), F.col("_age_n")))
+                 .drop("_age_sum", "_age_n"))
+    for c in ["CI_PREMIUM", "TI_PREMIUM", "TI_RIDER_PREM", "CI_RIDER_PREM"]:
+        out = out.withColumn(c, F.lit(None).cast(NUM))
+    return out.select(*[F.col(c).cast(T.StringType() if c == "SYSTEM_MPH_NO" else NUM).alias(c)
+                        for c in CERTIFICATE_DATA_COLS])
+
+
+def oracle_cross_check(spark, vmph, out, val):
+    """No Oracle copy of certificate_data exists. azbj_grp_valuation_mph holds, per FILE_NAME, member counts
+    written AFTER each run for the valuation date: where a scheme matches, compare NO_OF_MEMBERS."""
+    v = vmph.where(F.unix_timestamp("VALUATION_DATE") == F.lit(epoch(val)))
+    names = [r[0] for r in v.select("FILE_NAME").distinct().collect()]
+    print(f"   azbj_grp_valuation_mph rows at {val}: file names {sorted(str(n) for n in names)}")
+    ours = out.groupBy("SYSTEM_MPH_NO").agg(F.sum("NO_OF_MEMBERS").alias("ours"), F.count(F.lit(1)).alias("rows"))
+    res = []
+    for n in sorted(names, key=str):
+        o = v.where(F.col("FILE_NAME") == n).groupBy("MASTER_POLICY_NO").agg(F.sum("NO_OF_MEMBERS").alias("oracle"))
+        j = ours.join(o, ours.SYSTEM_MPH_NO == o.MASTER_POLICY_NO)
+        r = j.agg(F.count(F.lit(1)).alias("schemes"),
+                  F.sum((F.col("ours") == F.col("oracle")).cast("int")).alias("equal")).first()
+        if r["schemes"]:
+            res.append((n, r["schemes"], r["equal"] or 0))
+            print(f"   FILE_NAME={n}: {r['schemes']} schemes in both, members equal on {r['equal'] or 0}")
+            if (r["equal"] or 0) < r["schemes"]:
+                j.where(F.col("ours") != F.col("oracle")).select("SYSTEM_MPH_NO", "ours", "oracle", "rows").show(10, False)
+    return res
+
+
+
+# ============================================================ step 5 / data2
+CEXT_COLS_D2 = ["MASTER_POLICY_NO", "MEMBER_CODE", "ILLNESS_RIDER_PREMIUM", "ACCEL_CRIT_ILLNESS_RIDER_PREM",
+                "TI_RIDER_PREM", "CI_RIDER_PREM"]
+# mph_data, column order of Oracle: CREATE TABLE AS SELECT a.*, b.agent_code, ... (data1) + ALTER TABLE ADD (...)
+MPH_DATA_COLS = CERTIFICATE_DATA_COLS + [
+    "AGENT_CODE", "SCHEME_TYPE", "POLICY_BOND_TYPE", "CITY", "POLICY_HOLDER", "MPH_DOC", "TERM_START_DATE",
+    "RESERVES", "CI_RESERVE", "TPD_RESERVE", "TOTAL_OUTSTANDING_PERIOD", "AVERAGE_OUTSTANDING_PERIOD",
+    "REVERSAL_AMOUNT", "RELIANCE_MASTER_POLICY_NO", "GPW_PREMIUM_FY", "FUP_BLANK_COUNT", "BOOKING_FREQUENCY",
+    "MOD1", "NO_OF_DEATHS", "CLAIM_SUMASSURED", "VERTICAL_ID", "CHANNEL_CODE", "GPW_MA", "GPW_NB", "GPW_RB",
+    "GPW_ARNB", "GPW_ARRB", "GPW_CHANGE_SA_FIRSTYEAR", "GPW_CHANGE_SA_RENEWALYEAR", "GPW_CHANGE_DOB_FIRSTYEAR",
+    "GPW_CHANGE_DOB_RENEWALYEAR", "GPW_MD", "TI_RIDER_RESERVE", "CI_RIDER_RESERVE"]
+MPH_STRING = {"SYSTEM_MPH_NO", "AGENT_CODE", "SCHEME_TYPE", "POLICY_BOND_TYPE", "CITY", "POLICY_HOLDER",
+              "RELIANCE_MASTER_POLICY_NO", "BOOKING_FREQUENCY", "VERTICAL_ID", "CHANNEL_CODE"}
+MPH_TS = {"MPH_DOC", "TERM_START_DATE"}
+
+
+def mph_type(c):
+    return T.StringType() if c in MPH_STRING else T.TimestampType() if c in MPH_TS else NUM
+
+
+def conform_mph_data(df):
+    """Every column of mph_data, in Oracle's order and type; columns not yet set are NULL."""
+    have = {c.upper(): c for c in df.columns}
+    return df.select(*[(F.col(have[c]) if c in have else F.lit(None)).cast(mph_type(c)).alias(c)
+                       for c in MPH_DATA_COLS])
+
+
+def build_mph_data2_insert(certificate_data, mpc, mpe):
+    """gtln_mph_data2, statement 1:
+         INSERT INTO mph_data (...) SELECT a.*, b.agent_code, b.scheme_type, c.policy_bond_type,
+                POLICY_HOLDER_ADDRESS2 city, b.policy_holder, b.mph_doc, b.term_start_date, b.premium_frequecy, ...
+         FROM certificate_data a, azbj_master_policy_contract b, azbj_master_policy_extn c
+         WHERE a.system_mph_no = b.master_policy_no AND a.system_mph_no = c.master_policy_no
+    Comma join: every matching b and c row multiplies the scheme; a scheme missing from either drops out.
+    POLICY_HOLDER_ADDRESS2 is unprefixed: it exists only in the master contract (checked at run time).
+    CI_PREMIUM / TI_PREMIUM are not in the INSERT list -> NULL until statement 2."""
+    if "POLICY_HOLDER_ADDRESS2" not in mpc.columns or "POLICY_HOLDER_ADDRESS2" in mpe.columns:
+        raise RuntimeError("POLICY_HOLDER_ADDRESS2 must exist in exactly the master contract table, as in Oracle")
+    a = certificate_data.drop("CI_PREMIUM", "TI_PREMIUM")
+    b = mpc.select(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO"), "AGENT_CODE", "SCHEME_TYPE",
+                   F.col("POLICY_HOLDER_ADDRESS2").alias("CITY"), "POLICY_HOLDER", "MPH_DOC", "TERM_START_DATE",
+                   F.col("PREMIUM_FREQUECY").alias("BOOKING_FREQUENCY"))
+    c = mpe.select(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO"), "POLICY_BOND_TYPE")
+    return conform_mph_data(a.join(F.broadcast(b), "SYSTEM_MPH_NO").join(F.broadcast(c), "SYSTEM_MPH_NO"))
+
+
+def rider_schemes(mpc, mpe):
+    """FOR jk IN (SELECT master_policy_no FROM azbj_master_policy_extn
+                  WHERE scheme_type IN ('GTLN','PMJJ')
+                    AND (ILLNESS_RIDER_YN='Y' OR ACC_CRIT_ILLNESS_YN='Y' OR TI_RIDER_YN='Y' OR CI_RIDER_YN='Y')
+                    AND master_policy_no IN (SELECT master_policy_no FROM azbj_master_policy_contract
+                                             WHERE opus_flag='GROUP'))
+    The scheme type here is the EXTENSION's. A scheme listed twice is updated twice with the same values."""
+    flag = ((F.col("ILLNESS_RIDER_YN") == "Y") | (F.col("ACC_CRIT_ILLNESS_YN") == "Y")
+            | (F.col("TI_RIDER_YN") == "Y") | (F.col("CI_RIDER_YN") == "Y"))
+    grp = mpc.where(F.col("OPUS_FLAG") == "GROUP").select("MASTER_POLICY_NO")
+    return (mpe.where(F.col("SCHEME_TYPE").isin("GTLN", "PMJJ") & flag)
+               .join(F.broadcast(grp), "MASTER_POLICY_NO", "left_semi")
+               .select("MASTER_POLICY_NO").where(F.col("MASTER_POLICY_NO").isNotNull()).distinct())
+
+
+def build_rider_premiums(cert_pre, cext, riders):
+    """gtln_mph_data2, statement 2, per rider scheme:
+         SELECT SUM(illness_rider_premium), SUM(accel_crit_illness_rider_prem), SUM(a.ti_rider_prem),
+                SUM(a.ci_rider_prem)
+         FROM azbj_certificate_policy_extn a, azbj_certificate_policy b
+         WHERE a.master_policy_no = jk.master_policy_no AND a.master_policy_no = b.master_policy_no
+           AND a.member_code = b.member_code AND b.policy_status IN ('N','R')
+    An aggregate without GROUP BY always returns one row: no member -> all four NULL.
+    Duplicate extension / certificate rows for a member multiply, as in Oracle's join."""
+    a = cext.join(F.broadcast(riders), "MASTER_POLICY_NO", "left_semi")
+    b = (cert_pre.where(F.col("POLICY_STATUS").isin("N", "R"))
+                 .join(F.broadcast(riders), "MASTER_POLICY_NO", "left_semi")
+                 .select("MASTER_POLICY_NO", "MEMBER_CODE"))
+    s = (a.join(b, ["MASTER_POLICY_NO", "MEMBER_CODE"])
+          .groupBy("MASTER_POLICY_NO")
+          .agg(F.sum("ACCEL_CRIT_ILLNESS_RIDER_PREM").alias("r_ci"), F.sum("ILLNESS_RIDER_PREMIUM").alias("r_ti"),
+               F.sum("TI_RIDER_PREM").alias("r_tir"), F.sum("CI_RIDER_PREM").alias("r_cir")))
+    return riders.join(s, "MASTER_POLICY_NO", "left")          # every rider scheme gets a row, NULLs if no member
+
+
+def apply_rider_update(mph_data, rider):
+    """UPDATE mph_data SET ci_premium = v_ACCEL..., ti_premium = v_ILLNESS..., TI_RIDER_PREM = ..., CI_RIDER_PREM = ...
+       WHERE system_mph_no = jk.master_policy_no   -- rider schemes only; all others keep their values"""
+    r = rider.withColumnRenamed("MASTER_POLICY_NO", "SYSTEM_MPH_NO").withColumn("_hit", F.lit(True))
+    j = mph_data.join(F.broadcast(r), "SYSTEM_MPH_NO", "left")
+    hit = F.col("_hit").isNotNull()
+    j = (j.withColumn("CI_PREMIUM", F.when(hit, F.col("r_ci")).otherwise(F.col("CI_PREMIUM")))
+          .withColumn("TI_PREMIUM", F.when(hit, F.col("r_ti")).otherwise(F.col("TI_PREMIUM")))
+          .withColumn("TI_RIDER_PREM", F.when(hit, F.col("r_tir")).otherwise(F.col("TI_RIDER_PREM")))
+          .withColumn("CI_RIDER_PREM", F.when(hit, F.col("r_cir")).otherwise(F.col("CI_RIDER_PREM"))))
+    return conform_mph_data(j)
+
+
+# ============================================================ step 5 / data3
+GPW_UPLOAD_TYPES = ["NB", "RB", "ARNB", "ARRB", "MA"]
+CHANGE_TYPES = ["CHNGSA", "CHNGDOB"]
+PREM_COLS = ["BASIC_LIFE_COVER_PREMIUM", "ADB_PREMIUM", "TPD_PPD_PREMIUM", "ILLNESS_RIDER_PREMIUM",
+             "ACCEL_CRIT_ILLNESS_RIDER_PREM", "TI_RIDER_PREM", "CI_RIDER_PREM"]
+FIRST_YEAR_ACCOUNT_CATEGORY = "3110111101"
+# Change rows are added one batch at a time: v := NVL(v,0) + premium. A batch whose premium is NULL makes v NULL,
+# and the next batch restarts from 0. Oracle's batch order is undefined (GROUP BY, no ORDER BY); ours is
+# ACC_BATCH_ID ascending, NULLs first. Only matters when a change batch has a NULL premium -- counted at run time.
+CHANGE_BATCH_ORDER = "ACC_BATCH_ID ascending, NULLs first"
+
+
+def oracle_logged_date(spark, process, key, p):
+    """Value of 'key=DD-MON-RR' in Oracle's own START line for this run, or None."""
+    try:
+        logs = read_tbl(spark, BRONZE["logs"])
+    except Exception:                                  # noqa: BLE001
+        return None
+    rows = (logs.where((F.col("PROCESS_NAME") == process) & F.col("LOG_MESSAGE").contains(key + "="))
+                .select("LOG_MESSAGE", F.unix_timestamp("CREATION_DATE").alias("e")).collect())
+    for r in rows:
+        if dt.datetime.utcfromtimestamp(r["e"]).date() == p["RUN_DATE"]:
+            txt = r["LOG_MESSAGE"].split(key + "=")[1].split(",")[0].strip()
+            return dt.datetime.strptime(txt, "%d-%b-%y").date()
+    return None
+
+
+def premium_sum(df):
+    """SUM(BASIC_LIFE_COVER_PREMIUM) + NVL(SUM(ADB_PREMIUM),0) + ... + NVL(SUM(CI_RIDER_PREM),0)
+    The FIRST term has no NVL: if every basic premium in the group is NULL, the whole premium is NULL."""
+    z = F.lit(0).cast(NUM)
+    expr = F.sum("BASIC_LIFE_COVER_PREMIUM")
+    for c in PREM_COLS[1:]:
+        expr = expr + F.coalesce(F.sum(c), z)
+    return expr
+
+
+def natural_join(a, b):
+    """Oracle NATURAL JOIN: equal on every column the two tables share (RID is an sn-layer export column,
+    not Oracle's, and is dropped first). No shared column = cross join, as in Oracle."""
+    a, b = a.drop("RID"), b.drop("RID")
+    common = [c for c in a.columns if c in b.columns]
+    return (a.join(b, common) if common else a.crossJoin(b)), common
+
+
+def build_gpw_data3(mph_keys, prem, acc_ext, postings, categories, fy_end):
+    """gtln_mph_data3, per mph_data scheme (all rows start with gpw_premium_FY NULL):
+       1. NB/RB/ARNB/ARRB/MA: premium per upload type from azbj_grp_premium_details, ACCOUNTING_DATE > FY end.
+          A type with no row stays 0.
+       2. CHNGSA/CHNGDOB per ACC_BATCH_ID: first year if az_vt_postings NATURAL JOIN ac_v_account_categories has
+          a row for that batch with account category 3110111101, else renewal. CHNGDOB renewal is never filled
+          (the ELSIF repeats 'v_cnt > 0'), so a CHNGDOB batch without the posting is dropped.
+       3. GPW_PREMIUM_FY = NVL-sum of the five types and the four change columns (not MD).
+       4. GPW_MD = SUM(amount) from azbj_grp_acc_ext, event MD, EFFECTIVE_DATE > FY end (NULL if none).
+    Returns (frame keyed by SYSTEM_MPH_NO, notes)."""
+    z = F.lit(0).cast(NUM)
+    e_fy = F.lit(epoch(fy_end))
+    pd_ = (prem.where(F.unix_timestamp("ACCOUNTING_DATE") > e_fy)
+               .where(F.col("UPLOAD_TYPE").isin(*(GPW_UPLOAD_TYPES + CHANGE_TYPES)))
+               .join(F.broadcast(mph_keys.withColumnRenamed("SYSTEM_MPH_NO", "MASTER_POLICY_NO")),
+                     "MASTER_POLICY_NO", "left_semi")
+               .withColumnRenamed("MASTER_POLICY_NO", "SYSTEM_MPH_NO"))
+    notes = []
+    # 1. one value per (scheme, type)
+    t1 = (pd_.where(F.col("UPLOAD_TYPE").isin(*GPW_UPLOAD_TYPES)).groupBy("SYSTEM_MPH_NO", "UPLOAD_TYPE")
+             .agg(premium_sum(pd_).alias("p")))
+    out = mph_keys
+    for t in GPW_UPLOAD_TYPES:
+        v = t1.where(F.col("UPLOAD_TYPE") == t).select("SYSTEM_MPH_NO", F.col("p").alias("GPW_" + t))
+        out = out.join(v, "SYSTEM_MPH_NO", "left")
+    # a type with no row keeps its initial 0; a type whose premium is NULL is NULL
+    seen = t1.groupBy("SYSTEM_MPH_NO").pivot("UPLOAD_TYPE", GPW_UPLOAD_TYPES).agg(F.count(F.lit(1)))
+    for t in GPW_UPLOAD_TYPES:
+        seen = seen.withColumnRenamed(t, "_n_" + t)
+    out = out.join(seen, "SYSTEM_MPH_NO", "left")
+    for t in GPW_UPLOAD_TYPES:
+        out = out.withColumn("GPW_" + t, F.when(F.col("_n_" + t).isNull(), z).otherwise(F.col("GPW_" + t)))
+    # 2. change batches
+    t2 = (pd_.where(F.col("UPLOAD_TYPE").isin(*CHANGE_TYPES)).groupBy("SYSTEM_MPH_NO", "UPLOAD_TYPE", "ACC_BATCH_ID")
+             .agg(premium_sum(pd_).alias("p")))
+    n_chg = t2.select("SYSTEM_MPH_NO").distinct().count()
+    n_null = t2.where(F.col("p").isNull()).count()
+    notes.append(f"schemes with CHNGSA/CHNGDOB premium after {fy_end}: {n_chg}; change batches with NULL premium: "
+                 f"{n_null} (order {CHANGE_BATCH_ORDER})")
+    chg_cols = ["GPW_CHANGE_SA_FIRSTYEAR", "GPW_CHANGE_SA_RENEWALYEAR", "GPW_CHANGE_DOB_FIRSTYEAR",
+                "GPW_CHANGE_DOB_RENEWALYEAR"]
+    if postings is None:
+        if n_chg:
+            notes.append(f"az_vt_postings NOT AVAILABLE: the 4 change columns and GPW_PREMIUM_FY are left NULL for "
+                         f"those {n_chg} schemes (rerun when the table arrives)")
+        t2 = t2.withColumn("first", F.lit(None).cast("boolean"))
+    else:
+        nj, common = natural_join(postings, categories)
+        notes.append(f"az_vt_postings NATURAL JOIN ac_v_account_categories on {common or 'nothing (cross join)'}")
+        batches = t2.select(F.col("ACC_BATCH_ID").cast("long").alias("BATCH_ID")).where("BATCH_ID IS NOT NULL").distinct()
+        hits = (nj.where(F.col("ACCOUNT_CATEGORY_CODE") == FIRST_YEAR_ACCOUNT_CATEGORY)
+                  .select(F.col("BATCH_ID").cast("long").alias("BATCH_ID"))
+                  .join(F.broadcast(batches), "BATCH_ID", "left_semi").distinct().withColumn("first", F.lit(True)))
+        t2 = (t2.withColumn("BATCH_ID", F.col("ACC_BATCH_ID").cast("long"))
+                .join(F.broadcast(hits), "BATCH_ID", "left")
+                .withColumn("first", F.coalesce(F.col("first"), F.lit(False))).drop("BATCH_ID"))
+    target = (F.when((F.col("UPLOAD_TYPE") == "CHNGSA") & F.col("first"), F.lit("GPW_CHANGE_SA_FIRSTYEAR"))
+               .when((F.col("UPLOAD_TYPE") == "CHNGSA") & ~F.col("first"), F.lit("GPW_CHANGE_SA_RENEWALYEAR"))
+               .when((F.col("UPLOAD_TYPE") == "CHNGDOB") & F.col("first"), F.lit("GPW_CHANGE_DOB_FIRSTYEAR")))
+    pend = t2.select("SYSTEM_MPH_NO").distinct().withColumn("_pending", F.lit(True))   # schemes with change rows
+    t2 = t2.withColumn("target", target).where(F.col("target").isNotNull())        # CHNGDOB without posting: dropped
+    # v := NVL(v,0) + p, in batch order: the value is the sum after the last NULL premium; NULL if the last is NULL
+    w = Window.partitionBy("SYSTEM_MPH_NO", "target").orderBy(F.col("ACC_BATCH_ID").asc_nulls_first())
+    t2 = (t2.withColumn("rn", F.row_number().over(w))
+            .withColumn("last_null", F.max(F.when(F.col("p").isNull(), F.col("rn"))).over(
+                Window.partitionBy("SYSTEM_MPH_NO", "target")))
+            .withColumn("n", F.max("rn").over(Window.partitionBy("SYSTEM_MPH_NO", "target"))))
+    acc = (t2.groupBy("SYSTEM_MPH_NO", "target")
+             .agg(F.max("n").alias("n"), F.max("last_null").alias("last_null"),
+                  F.sum(F.when(F.col("last_null").isNull() | (F.col("rn") > F.col("last_null")), F.col("p"))).alias("s"))
+             .withColumn("v", F.when(F.col("last_null") == F.col("n"), F.lit(None).cast(NUM))
+                                .otherwise(F.coalesce(F.col("s"), z))))
+    for c in chg_cols:
+        if c == "GPW_CHANGE_DOB_RENEWALYEAR":                  # never assigned after its initial 0
+            out = out.withColumn(c, z)
+            continue
+        v = acc.where(F.col("target") == c).select("SYSTEM_MPH_NO", F.col("v").alias(c), F.lit(True).alias("_has"))
+        out = (out.join(v, "SYSTEM_MPH_NO", "left")              # no batch -> initial 0; a NULL result stays NULL
+                  .withColumn(c, F.when(F.col("_has").isNull(), z).otherwise(F.col(c))).drop("_has"))
+    if postings is None:
+        out = out.join(pend, "SYSTEM_MPH_NO", "left")
+        for c in chg_cols:
+            out = out.withColumn(c, F.when(F.col("_pending").isNotNull(), F.lit(None).cast(NUM)).otherwise(F.col(c)))
+    # 3. total (Oracle: NVL of each of the nine)
+    total = None
+    for c in ["GPW_" + t for t in GPW_UPLOAD_TYPES] + chg_cols:
+        term = F.coalesce(F.col(c), z)
+        total = term if total is None else total + term
+    out = out.withColumn("GPW_PREMIUM_FY", total)
+    if postings is None:
+        out = out.withColumn("GPW_PREMIUM_FY", F.when(F.col("_pending").isNotNull(), F.lit(None).cast(NUM))
+                                                 .otherwise(F.col("GPW_PREMIUM_FY")))
+    # 4. MD from the account extension
+    md = (acc_ext.where((F.col("EVENT_TYPE_CODE") == "MD") & (F.unix_timestamp("EFFECTIVE_DATE") > e_fy))
+                 .groupBy(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO")).agg(F.sum("AMOUNT").cast(NUM).alias("GPW_MD")))
+    out = out.join(F.broadcast(md.join(F.broadcast(mph_keys), "SYSTEM_MPH_NO", "left_semi")), "SYSTEM_MPH_NO", "left")
+    keep = ["SYSTEM_MPH_NO", "GPW_MD", "GPW_PREMIUM_FY"] + ["GPW_" + t for t in GPW_UPLOAD_TYPES] + chg_cols
+    return out.select(*[F.col(c).cast(NUM).alias(c) if c != "SYSTEM_MPH_NO" else F.col(c) for c in keep]), notes
+
+
+# ============================================================ step 5 / data5
+DAYS_PER_YEAR = Decimal("365.25")
+SECS_PER_DAY = 86400
+CEXT_RIDER_COLS = ["ACCEL_CRIT_ILLNESS_RIDER_PREM", "TI_RIDER_PREM", "CI_RIDER_PREM"]
+RESERVE_SUMS = ["_p", "_ci", "_tpd", "_ti", "_cin"]          # premium, CI rider, TPD, TI rider, CI rider (new)
+
+
+def _reserves(groups):
+    """Exact per-scheme totals from (secs, n, sums) groups of members with a positive outstanding duration.
+    Oracle per member: dur = (RCED + 1) - valuation date (days, a fraction if a time is present);
+    reserve = dur * premium / 365.25, summed. Here: SUM over groups of secs * S / (86400 * 365.25), exact."""
+    with localcontext() as ctx:
+        ctx.prec = 60
+        den = Decimal(SECS_PER_DAY) * DAYS_PER_YEAR
+        tot = [Decimal(0)] * 5
+        out_secs = Decimal(0)
+        for g in groups or []:
+            sec = Decimal(g["secs"])
+            out_secs += sec * Decimal(g["n"])
+            for k, c in enumerate(RESERVE_SUMS):
+                tot[k] += sec * Decimal(g[c] if g[c] is not None else 0)
+        q2, q10 = Decimal("0.01"), Decimal("1E-10")
+        r = [t / den for t in tot]
+        return (r[0].quantize(q2, ROUND_HALF_UP), r[1].quantize(q10, ROUND_HALF_UP), r[2].quantize(q10, ROUND_HALF_UP),
+                r[3].quantize(q10, ROUND_HALF_UP), r[4].quantize(q10, ROUND_HALF_UP),
+                (out_secs / Decimal(SECS_PER_DAY)).quantize(q10, ROUND_HALF_UP))
+
+
+RESERVE_OUT = ["RESERVES", "CI_RESERVE", "TPD_RESERVE", "TI_RIDER_RESERVE", "CI_RIDER_RESERVE", "TOTAL_OUTSTANDING_PERIOD"]
+reserves_udf = F.udf(_reserves, T.StructType([T.StructField(c, NUM) for c in RESERVE_OUT]))
+
+
+def data5_driver(mpc, mph_keys):
+    """FOR jk IN (SELECT master_policy_no FROM azbj_master_policy_contract WHERE scheme_type IN ('GTLN','PMJJ')
+                  AND EXISTS (SELECT 1 FROM mph_data WHERE system_mph_no = master_policy_no))
+    No OPUS_FLAG filter here. A scheme listed twice is processed twice with the same result."""
+    return (mpc.where(F.col("SCHEME_TYPE").isin("GTLN", "PMJJ")).select(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO"))
+               .join(F.broadcast(mph_keys), "SYSTEM_MPH_NO", "left_semi").distinct())
+
+
+def build_reserves_data5(driven, cert_pre, cext, val):
+    """gtln_mph_data5(valuation date), per driven scheme:
+      members = certificate POLICY_STATUS IN ('N','R') AND RISK_COVERAGE_END_DATE IS NOT NULL
+      per member: premium = NVL(basic,0), tpd = NVL(TPD_PPD_COVER_PREMIUM,0);
+        rider premiums from azbj_certificate_policy_extn by (scheme, member code) with SELECT INTO --
+        no row or more than one row -> WHEN OTHERS -> all 0; one row -> NVL(ACCEL_CRIT..,0), NVL(TI_RIDER_PREM,0),
+        NVL(CI_RIDER_PREM,0)
+        dur = RCED + 1 - valuation date; if dur > 0: reserve parts = dur * prem / 365.25, else 0 and dur 0
+      RESERVES = ROUND(sum,2); CI/TPD/TI_RIDER/CI_RIDER reserves and TOTAL_OUTSTANDING_PERIOD unrounded
+      (here: exact, half-up at 10 dp -- the width of our decimal type);
+      FUP_BLANK_COUNT = COUNT of N/R members with RCED NULL.
+    A driven scheme with no qualifying member gets 0 everywhere."""
+    z = F.lit(0).cast(NUM)
+    act = cert_pre.where(F.col("POLICY_STATUS").isin("N", "R")).join(F.broadcast(driven.withColumnRenamed(
+        "SYSTEM_MPH_NO", "MASTER_POLICY_NO")), "MASTER_POLICY_NO", "left_semi")
+    blank = (act.where(F.col("RISK_COVERAGE_END_DATE").isNull()).groupBy(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO"))
+                .agg(F.count(F.lit(1)).cast(NUM).alias("FUP_BLANK_COUNT")))
+    one = (cext.groupBy("MASTER_POLICY_NO", "MEMBER_CODE")
+               .agg(F.count(F.lit(1)).alias("_n"), *[F.first(c).alias(c) for c in CEXT_RIDER_COLS])
+               .where(F.col("_n") == 1)
+               .select("MASTER_POLICY_NO", "MEMBER_CODE",
+                       *[F.coalesce(F.col(c).cast(NUM), z).alias(c) for c in CEXT_RIDER_COLS]))
+    secs = (F.unix_timestamp("RISK_COVERAGE_END_DATE") + F.lit(SECS_PER_DAY) - F.lit(epoch(val))).cast("long")
+    m = (act.where(F.col("RISK_COVERAGE_END_DATE").isNotNull())
+            .withColumn("secs", secs).where(F.col("secs") > 0)
+            .join(one, ["MASTER_POLICY_NO", "MEMBER_CODE"], "left")
+            .select("MASTER_POLICY_NO", "secs",
+                    F.coalesce(F.col("BASIC_LIFE_COVER_PREMIUM").cast(NUM), z).alias("_p"),
+                    F.coalesce(F.col("ACCEL_CRIT_ILLNESS_RIDER_PREM"), z).alias("_ci"),
+                    F.coalesce(F.col("TPD_PPD_COVER_PREMIUM").cast(NUM), z).alias("_tpd"),
+                    F.coalesce(F.col("TI_RIDER_PREM"), z).alias("_ti"),
+                    F.coalesce(F.col("CI_RIDER_PREM"), z).alias("_cin")))
+    g = (m.groupBy("MASTER_POLICY_NO", "secs")                                    # members sharing a duration
+          .agg(F.count(F.lit(1)).alias("n"), *[F.sum(c).alias(c) for c in RESERVE_SUMS])
+          .groupBy(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO"))
+          .agg(F.collect_list(F.struct("secs", "n", *RESERVE_SUMS)).alias("_g")))
+    out = (driven.join(g, "SYSTEM_MPH_NO", "left").join(blank, "SYSTEM_MPH_NO", "left")
+                 .withColumn("_r", reserves_udf(F.col("_g"))))
+    return out.select("SYSTEM_MPH_NO", *[F.col("_r." + c).alias(c) for c in RESERVE_OUT],
+                      F.coalesce(F.col("FUP_BLANK_COUNT"), z).alias("FUP_BLANK_COUNT"))
+
+
+# ============================================================ step 5 / data7
+VARCHAR_LIMITS = {"AGENT_CODE": 100, "CITY": 100, "POLICY_HOLDER": 400, "CHANNEL_CODE": 100, "VERTICAL_ID": 100}
+RELIANCE_MAX_BYTES = 10            # mph_data.RELIANCE_MASTER_POLICY_NO is VARCHAR2(10)
+
+
+def build_scheme_details_data7(mph_keys, mpc, mpe):
+    """gtln_mph_data7, first block (one anonymous block, no exception handler, commit at the end):
+      per mph_data row: SELECT agent_code, POLICY_HOLDER_ADDRESS2, policy_holder, term_start_date, channel_code INTO
+      FROM azbj_master_policy_contract; SELECT vertical_id INTO FROM azbj_master_policy_extn
+      -> no row, more than one row, or a value longer than the PL/SQL variable fails the WHOLE block in Oracle:
+         we stop with the list of schemes instead of producing anything.
+      UPDATE sets policy_bond_type = v_policy_bond_type, a variable never assigned -> NULL (Oracle bug, kept).
+      RELIANCE_MASTER_POLICY_NO = MAIN_MASTER_POLICY_NO (its own block swallows errors): stays NULL when the value
+      does not fit VARCHAR2(10)."""
+    b = (mpc.join(F.broadcast(mph_keys.withColumnRenamed("SYSTEM_MPH_NO", "MASTER_POLICY_NO")), "MASTER_POLICY_NO", "left_semi")
+            .select(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO"), "AGENT_CODE",
+                    F.col("POLICY_HOLDER_ADDRESS2").alias("CITY"), "POLICY_HOLDER", "TERM_START_DATE", "CHANNEL_CODE",
+                    F.col("MAIN_MASTER_POLICY_NO").cast("string").alias("_rel")))
+    c = (mpe.join(F.broadcast(mph_keys.withColumnRenamed("SYSTEM_MPH_NO", "MASTER_POLICY_NO")), "MASTER_POLICY_NO", "left_semi")
+            .select(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO"), F.col("VERTICAL_ID").cast("string").alias("VERTICAL_ID")))
+    nb = b.groupBy("SYSTEM_MPH_NO").count().withColumnRenamed("count", "mpc_rows")
+    nc = c.groupBy("SYSTEM_MPH_NO").count().withColumnRenamed("count", "mpe_rows")
+    bad = (mph_keys.join(nb, "SYSTEM_MPH_NO", "left").join(nc, "SYSTEM_MPH_NO", "left").fillna(0, ["mpc_rows", "mpe_rows"])
+                   .where((F.col("mpc_rows") != 1) | (F.col("mpe_rows") != 1)))
+    if bad.limit(1).count():
+        bad.show(50, False)
+        raise RuntimeError("data7: these schemes have no row or more than one row in the master contract / extension. "
+                           "Oracle's gtln_mph_data7 fails on them (SELECT INTO) and writes nothing.")
+    d = b.join(c, "SYSTEM_MPH_NO")
+    long_ = d.where(F.greatest(*[F.coalesce(F.expr(f"octet_length({k})"), F.lit(0)) - F.lit(v)
+                                 for k, v in VARCHAR_LIMITS.items()]) > 0)
+    if long_.limit(1).count():
+        long_.show(50, False)
+        raise RuntimeError("data7: a value is longer than Oracle's PL/SQL variable (VALUE_ERROR fails the whole block).")
+    rel = F.when(F.expr("octet_length(_rel)") <= RELIANCE_MAX_BYTES, F.col("_rel"))
+    return d.select("SYSTEM_MPH_NO", "AGENT_CODE", "CITY", "POLICY_HOLDER", F.lit(None).cast("string").alias("POLICY_BOND_TYPE"),
+                    "TERM_START_DATE", "VERTICAL_ID", "CHANNEL_CODE", rel.alias("RELIANCE_MASTER_POLICY_NO"),
+                    (F.col("_rel").isNotNull() & rel.isNull()).alias("_rel_too_long"))
+
+
+def build_avg_outstanding(mph):
+    """UPDATE mph_data SET average_outstanding_period = ROUND(total_outstanding_period / NO_OF_MEMBERS, 2)"""
+    k = mph.select("SYSTEM_MPH_NO", "TOTAL_OUTSTANDING_PERIOD", "NO_OF_MEMBERS").distinct()
+    return k.select("SYSTEM_MPH_NO", exact_div(F.col("TOTAL_OUTSTANDING_PERIOD"), F.col("NO_OF_MEMBERS"), 2)
+                    .alias("AVERAGE_OUTSTANDING_PERIOD"))
+
+
+def build_deaths_data7(mph_keys, cert_pre, clm):
+    """Second block (per scheme): SELECT SUM(basic_sa_granted), COUNT(1) FROM azbj_certificate_policy
+         WHERE master_policy_no = scheme AND policy_status IN ('C')
+           AND member_code IN (SELECT member_policy_no FROM azbj_gtl_clm_info
+                               WHERE accounting_flag = 'Y' AND master_policy_no = scheme)
+       NO_OF_DEATHS = count (0 if none), CLAIM_SUMASSURED = sum (NULL if none)."""
+    claims = (clm.where(F.col("ACCOUNTING_FLAG") == "Y")
+                 .select("MASTER_POLICY_NO", F.col("MEMBER_POLICY_NO").cast("string").alias("MEMBER_CODE")).distinct())
+    dead = (cert_pre.where(F.col("POLICY_STATUS") == "C")
+                    .join(F.broadcast(mph_keys.withColumnRenamed("SYSTEM_MPH_NO", "MASTER_POLICY_NO")), "MASTER_POLICY_NO", "left_semi")
+                    .join(claims, ["MASTER_POLICY_NO", "MEMBER_CODE"], "left_semi")
+                    .groupBy(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO"))
+                    .agg(F.count(F.lit(1)).cast(NUM).alias("NO_OF_DEATHS"), F.sum("BASIC_SA_GRANTED").cast(NUM).alias("CLAIM_SUMASSURED")))
+    return (mph_keys.join(dead, "SYSTEM_MPH_NO", "left")
+                    .select("SYSTEM_MPH_NO", F.coalesce(F.col("NO_OF_DEATHS"), F.lit(0).cast(NUM)).alias("NO_OF_DEATHS"),
+                            "CLAIM_SUMASSURED"))
+
+
+def hold(df):
+    """mph_data between parts: Oracle updates one table in place; we keep it in memory (a few thousand rows),
+    cut off from its lineage, and write it once at the end. Rewriting the output path while it is being read
+    breaks on parquet and keeps lineage growing."""
+    return df.select(*MPH_DATA_COLS).localCheckpoint(eager=True)
+
+
+def apply_by_scheme(mph_data, vals):
+    """UPDATE mph_data SET <vals columns> WHERE system_mph_no = ... -- every row of the scheme gets the values."""
+    cols = [c for c in vals.columns if c != "SYSTEM_MPH_NO"]
+    j = mph_data.drop(*cols).join(vals, "SYSTEM_MPH_NO", "left")
+    return conform_mph_data(j)
+
+
+# ============================================================ step 5 / data4
+REVERSAL_UPLOAD_TYPE = "REVERSAL"
+
+
+def build_reversal_data4(mph_keys, prem, fy_end):
+    """gtln_mph_data4, per mph_data row with REVERSAL_AMOUNT NULL (every row at this point):
+         SELECT NVL(SUM(BASIC_LIFE_COVER_PREMIUM),0) FROM azbj_grp_premium_details
+          WHERE master_policy_no = i.SYSTEM_MPH_NO AND EFFECTIVE_DATE > <FY end> AND upload_type IN ('REVERSAL')
+         UPDATE mph_data SET reversal_amount = <that> WHERE SYSTEM_MPH_NO = i.SYSTEM_MPH_NO
+    EFFECTIVE_DATE here (data3 used ACCOUNTING_DATE). Only the basic premium -- rider premiums are not summed.
+    The FY-end literal is a date at 00:00, so a reversal effective on the FY-end day after midnight counts.
+    A scheme with no reversal, or only NULL basic premiums, gets 0. Returns a frame keyed by SYSTEM_MPH_NO."""
+    e_fy = F.lit(epoch(fy_end))
+    rev = (prem.where((F.col("UPLOAD_TYPE") == REVERSAL_UPLOAD_TYPE) & (F.unix_timestamp("EFFECTIVE_DATE") > e_fy))
+               .groupBy(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO"))
+               .agg(F.sum("BASIC_LIFE_COVER_PREMIUM").cast(NUM).alias("_rev")))
+    return (mph_keys.join(F.broadcast(rev.join(F.broadcast(mph_keys), "SYSTEM_MPH_NO", "left_semi")), "SYSTEM_MPH_NO", "left")
+                    .select("SYSTEM_MPH_NO", F.coalesce(F.col("_rev"), F.lit(0).cast(NUM)).cast(NUM).alias("REVERSAL_AMOUNT")))
+
+
+# ================================================================== main
+def main():
+    spark = build_spark("Group_step5_gtln")
+    p = load_run_params(spark, VALUATION_MONTH)
+    state = load_table_state(spark, VALUATION_MONTH)
+    vm, rid, val = p["VALUATION_MONTH"], p["RUN_ID"], p["VALUATION_DATE"]
+    S = lambda what: Stage(spark, vm, PROCESS, what, rid)              # noqa: E731
+    print(f"run_params: valuation month {vm}, valuation date {val}, run date {p['RUN_DATE']}")
+    rd = lambda k: read_src(spark, BRONZE[k], *DATE_STORAGE[k], label=k)   # noqa: E731
+    mpc, mpe = rd("mpc").cache(), rd("mpe").cache()
+
+    # ------------------------------------------------------------------ data1
+    log_msg(spark, vm, "GTLN_MPH_DATA1", "START", rid)
+    with S("data1 driver: master contract GTLN/PMJJ, OPUS_FLAG = 'GROUP'") as st:
+        driver = gtln_driver(mpc).cache()
+        st.rows = driver.count()
+        dup = driver.groupBy("MASTER_POLICY_NO").count().where("count > 1")
+        nd, nn = dup.count(), driver.where(F.col("MASTER_POLICY_NO").isNull()).count()
+        st.note = f"schemes listed more than once={nd}, blank scheme numbers={nn}"
+        if nd:
+            print("   schemes listed more than once (Oracle inserts them once per listing):")
+            dup.show(20, False)
+
+    with S("stage certificate: GTLN/PMJJ schemes, needed columns, as at 08:57 (pre-moratorium)") as st:
+        keys = driver.where(F.col("MASTER_POLICY_NO").isNotNull()).distinct()
+        cert = rd("cert").select(*CERT_COLS_D1).join(F.broadcast(keys), "MASTER_POLICY_NO", "left_semi")
+        marked = cert.where(F.col("ADD_INSRD_RELATION") == "ABC").count()
+        cert_pre = stage_out(cert_for_pre_moratorium_jobs(cert, state)
+                             .drop("ADD_INSRD_RELATION", "ACCRUED_GRATUITY", "ACCRUED_LIABILITY", "MEDICAL_SUB_DATE"),
+                             "step5_cert")
+        st.rows = cert_pre.count()
+        st.note = f"moratorium-marked rows in these schemes={marked} (restored if any)"
+
+    with S("certificate_data (gtln_mph_data1)") as st:
+        cd = write_out(build_certificate_data(cert_pre, driver), "certificate_data", CERTIFICATE_DATA_COLS)
+        st.rows = cd.count()
+        r = cd.agg(F.countDistinct("SYSTEM_MPH_NO").alias("schemes"), F.sum("NO_OF_MEMBERS").alias("members"),
+                   F.sum(F.col("AVERAGE_AGE").isNull().cast("int")).alias("null_age")).first()
+        no_member = keys.join(cd.select(F.col("SYSTEM_MPH_NO").alias("MASTER_POLICY_NO")), "MASTER_POLICY_NO",
+                              "left_anti").count()
+        st.note = (f"schemes={r['schemes']} members={r['members']} schemes with no active member (no row)={no_member} "
+                   f"rows with NULL average age={r['null_age']}")
+    log_msg(spark, vm, "GTLN_MPH_DATA1", f"COMPLETED rows={st.rows}", rid)
+
+    # ------------------------------------------------------------------ data2
+    log_msg(spark, vm, "GTLN_MPH_DATA2", "START", rid)
+    with S("mph_data insert (data2 statement 1)") as st:
+        ins = build_mph_data2_insert(cd, mpc, mpe).cache()
+        st.rows = ins.count()
+        lost = (cd.select("SYSTEM_MPH_NO").distinct()
+                  .join(ins.select("SYSTEM_MPH_NO").distinct(), "SYSTEM_MPH_NO", "left_anti"))
+        n_lost = lost.count()
+        grew = (ins.groupBy("SYSTEM_MPH_NO").count().withColumnRenamed("count", "n_mph")
+                   .join(cd.groupBy("SYSTEM_MPH_NO").count().withColumnRenamed("count", "n_cd"), "SYSTEM_MPH_NO")
+                   .where(F.col("n_mph") > F.col("n_cd")))
+        n_grew = grew.count()
+        st.note = (f"certificate_data rows={cd.count()}; schemes dropped (not in master contract or extension)="
+                   f"{n_lost}; schemes multiplied by duplicate master rows={n_grew}")
+        if n_lost:
+            print("   schemes dropped by the join:"); lost.show(20, False)
+        if n_grew:
+            print("   schemes multiplied by duplicate master rows:"); grew.show(20, False)
+    log_msg(spark, vm, "GTLN_MPH_DATA2", "STEP1", rid)
+
+    with S("rider premiums (data2 statement 2)") as st:
+        riders = rider_schemes(mpc, mpe).cache()
+        cext = rd("cext").select(*CEXT_COLS_D2).cache()
+        rider = build_rider_premiums(cert_pre, cext, riders).cache()
+        in_mph = riders.join(ins.select(F.col("SYSTEM_MPH_NO").alias("MASTER_POLICY_NO")).distinct(),
+                             "MASTER_POLICY_NO", "left_semi").count()
+        st.rows = rider.count()
+        st.note = f"rider schemes={st.rows}, of which in mph_data={in_mph}"
+
+    with S("mph_data (gtln_mph_data2)") as st:
+        mph = hold(apply_rider_update(ins, rider))
+        st.rows = mph.count()
+        st.note = f"schemes={mph.select('SYSTEM_MPH_NO').distinct().count()}"
+    log_msg(spark, vm, "GTLN_MPH_DATA2", "COMPLETED", rid)
+
+    # ------------------------------------------------------------------ data3
+    fy_end = p["PREV_FY_END_DATE"]
+    ora_fy = oracle_logged_date(spark, "GTLN_MPH_DATA3", "p_last_fy_end_date", p)
+    if ora_fy is not None and ora_fy != fy_end:
+        raise ValueError(f"data3: run_params PREV_FY_END_DATE={fy_end} but Oracle's June run typed {ora_fy}.")
+    log_msg(spark, vm, "GTLN_MPH_DATA3", f"START p_last_fy_end_date={fy_end.strftime('%d-%b-%y').upper()}", rid)
+    with S(f"GPW (data3), accounting/effective date > {fy_end}") as st:
+        prem = rd("prem").select("MASTER_POLICY_NO", "UPLOAD_TYPE", "ACC_BATCH_ID", "ACCOUNTING_DATE", "EFFECTIVE_DATE",
+                                 *PREM_COLS).cache()
+        acc_ext = rd("accext").select("MASTER_POLICY_NO", "EVENT_TYPE_CODE", "EFFECTIVE_DATE", "AMOUNT")
+        postings = try_read(spark, BRONZE["postings"])
+        categories = read_tbl(spark, BRONZE["categories"])
+        keys = mph.select("SYSTEM_MPH_NO").where(F.col("SYSTEM_MPH_NO").isNotNull()).distinct()
+        gpw, notes = build_gpw_data3(keys, prem, acc_ext, postings, categories, fy_end)
+        mph = hold(apply_by_scheme(mph, gpw.cache()))
+        st.rows = mph.count()
+        st.note = f"FY end {fy_end} (Oracle log: {ora_fy}); " + "; ".join(notes)
+        for n in notes:
+            print("   -", n)
+    log_msg(spark, vm, "GTLN_MPH_DATA3", "COMPLETED", rid)
+
+    # ------------------------------------------------------------------ data4
+    ora_fy4 = oracle_logged_date(spark, "GTLN_MPH_DATA4", "p_last_fy_end_date", p)
+    if ora_fy4 is not None and ora_fy4 != fy_end:
+        raise ValueError(f"data4: run_params PREV_FY_END_DATE={fy_end} but Oracle's June run typed {ora_fy4}.")
+    log_msg(spark, vm, "GTLN_MPH_DATA4", f"START p_last_fy_end_date={fy_end.strftime('%d-%b-%y').upper()}", rid)
+    with S(f"reversals (data4), upload type REVERSAL, effective date > {fy_end}") as st:
+        already = mph.where(F.col("REVERSAL_AMOUNT").isNotNull()).count()
+        if already:
+            raise ValueError(f"data4: {already} mph_data rows already have REVERSAL_AMOUNT; Oracle updates only NULL rows. "
+                             "Rerun step 5 from data1.")
+        keys = mph.select("SYSTEM_MPH_NO").where(F.col("SYSTEM_MPH_NO").isNotNull()).distinct()
+        rev = build_reversal_data4(keys, prem, fy_end).cache()
+        mph = hold(apply_by_scheme(mph, rev))
+        st.rows = mph.count()
+        r = rev.agg(F.sum((F.col("REVERSAL_AMOUNT") != 0).cast("int")).alias("n"), F.sum("REVERSAL_AMOUNT").alias("t")).first()
+        still_null = mph.where(F.col("REVERSAL_AMOUNT").isNull()).count()
+        st.note = (f"FY end {fy_end} (Oracle log: {ora_fy4}); schemes with a reversal={r['n']} total={r['t']}; "
+                   f"rows still NULL (Oracle's check query, expect 0)={still_null}")
+    log_msg(spark, vm, "GTLN_MPH_DATA4", "COMPLETED", rid)
+
+    # ------------------------------------------------------------------ data5
+    log_msg(spark, vm, "GTLN_MPH_DATA5", f"START p_valuation_date={val.strftime('%d-%b-%y').upper()}", rid)
+    with S(f"reserves (data5), valuation date {val}") as st:
+        keys = mph.select("SYSTEM_MPH_NO").where(F.col("SYSTEM_MPH_NO").isNotNull()).distinct()
+        driven = data5_driver(mpc, keys).cache()
+        res = build_reserves_data5(driven, cert_pre, cext, val).cache()
+        mph = hold(apply_by_scheme(mph, res))
+        st.rows = mph.count()
+        n_drv, n_keys = driven.count(), keys.count()
+        r = res.agg(F.sum("RESERVES").alias("res"), F.sum("FUP_BLANK_COUNT").alias("blank")).first()
+        still_null = mph.where(F.col("RESERVES").isNull()).count()
+        st.note = (f"schemes driven={n_drv} of {n_keys} in mph_data; total reserves={r['res']}; members with blank "
+                   f"FUP={r['blank']}; rows with RESERVES NULL (Oracle's check query, expect 0)={still_null}")
+    log_msg(spark, vm, "GTLN_MPH_DATA5", "COMPLETED", rid)
+
+    # ------------------------------------------------------------------ data7
+    log_msg(spark, vm, "GTLN_MPH_DATA7", "START", rid)
+    with S("scheme details + average outstanding period + reliance (data7 block 1)") as st:
+        keys = mph.select("SYSTEM_MPH_NO").where(F.col("SYSTEM_MPH_NO").isNotNull()).distinct()
+        det = build_scheme_details_data7(keys, mpc, mpe).cache()
+        n_long = det.where("_rel_too_long").count()
+        mph = hold(apply_by_scheme(mph, det.drop("_rel_too_long")))
+        mph = hold(apply_by_scheme(mph, build_avg_outstanding(mph)))
+        st.rows = mph.count()
+        st.note = (f"schemes updated={det.count()}; POLICY_BOND_TYPE set NULL (Oracle bug kept); main master policy "
+                   f"numbers longer than 10 bytes left NULL={n_long}")
+    log_msg(spark, vm, "GTLN_MPH_DATA7", "STEP2", rid)
+    with S("deaths and claim sum assured (data7 block 2)") as st:
+        clm = try_read(spark, BRONZE["clm"])
+        if clm is None:
+            st.note = "azbj_gtl_clm_info NOT IN BRONZE: NO_OF_DEATHS / CLAIM_SUMASSURED left NULL -- rerun when loaded"
+            print("   !!", st.note)
+        else:
+            dth = build_deaths_data7(keys, cert_pre, clm).cache()
+            mph = hold(apply_by_scheme(mph, dth))
+            r = dth.agg(F.sum("NO_OF_DEATHS").alias("d"), F.sum("CLAIM_SUMASSURED").alias("s")).first()
+            st.note = f"deaths={r['d']} claim sum assured={r['s']}"
+        st.rows = mph.count()
+    log_msg(spark, vm, "GTLN_MPH_DATA7", "COMPLETED", rid)
+
+    with S("write mph_data (end of 5_GTLN)") as st:
+        mph = write_out(mph, "mph_data", MPH_DATA_COLS)
+        st.rows = mph.count()
+
+    with S("cross-check against azbj_grp_valuation_mph") as st:
+        res = oracle_cross_check(spark, rd("vmph"), cd, val)
+        st.note = "; ".join(f"{n}: {e}/{s} equal" for n, s, e in res) or "no matching scheme"
+
+    print("\nOutputs:", OUT_BASE + "certificate_data/", OUT_BASE + "mph_data/")
+    filled = [c for c in MPH_DATA_COLS if c in CERTIFICATE_DATA_COLS or c in
+              ("AGENT_CODE", "SCHEME_TYPE", "POLICY_BOND_TYPE", "CITY", "POLICY_HOLDER", "MPH_DOC",
+               "TERM_START_DATE", "BOOKING_FREQUENCY", "GPW_PREMIUM_FY", "GPW_MD", "GPW_MA", "GPW_NB",
+               "GPW_RB", "GPW_ARNB", "GPW_ARRB", "GPW_CHANGE_SA_FIRSTYEAR", "GPW_CHANGE_SA_RENEWALYEAR",
+               "GPW_CHANGE_DOB_FIRSTYEAR", "GPW_CHANGE_DOB_RENEWALYEAR", "REVERSAL_AMOUNT", "RESERVES", "CI_RESERVE",
+               "TPD_RESERVE", "TI_RIDER_RESERVE", "CI_RIDER_RESERVE", "TOTAL_OUTSTANDING_PERIOD", "FUP_BLANK_COUNT",
+               "AVERAGE_OUTSTANDING_PERIOD", "RELIANCE_MASTER_POLICY_NO", "VERTICAL_ID", "CHANNEL_CODE", "NO_OF_DEATHS",
+               "CLAIM_SUMASSURED")]
+    print("mph_data totals (columns filled so far):")
+    mph.agg(*[F.sum(c).alias(c) for c in filled if mph_type(c) == NUM]).show(1, False, vertical=True)
+    print("mph_data NULL counts (columns filled so far):")
+    mph.agg(*[F.sum(F.col(c).isNull().cast("int")).alias(c) for c in filled]).show(1, False, vertical=True)
+    mph.groupBy("SCHEME_TYPE").agg(F.count(F.lit(1)).alias("rows"), F.sum("NO_OF_MEMBERS").alias("members")).show()
+    return mph
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+"""
+Group valuation -- Step 5, scripts 5_GTLN_01 .. 5_GTLN_08  ->  MPH_DATA_CHECK  (one cell, final dataset)
+=============================================================================
+Run after group_step5_gtln.py (needs its mph_data) and step 1 (needs azbj_gtln_member_data). Scripts in order,
+one function each, every one applied to the result of the one before:
+  01 check_01_create   mph_data + azbj_gtln_member_data rows, PMJJ deleted, columns UIN/GPW_TR/STATUS/UPDATE_DATE
+  02 check_02_zero     all GPW columns 0 (data3's GPW is discarded), STATUS NULL
+  03 build_check03_gpw GPW per upload type from azbj_grp_upload_detail x certificate x extension x acc_ext
+                       (acc_ext effective date >= run_params GTLN_SCRIPT_FY_START; joined on type + upload date);
+                       MD / TR = current premium - _MD / _TR backup columns; STATUS 'A'
+  04 check_04_tr       GPW_TR = AMOUNT of the scheme's acc_ext TR row (any date); 2+ rows -> Oracle's UPDATE fails
+  05 check_05_reserves reserves for every row (data5 formula, valuation date from run_params), STATUS 'B'
+  06 build_check06_change  GPW_CHANGE_SA_FIRSTYEAR from policy-servicing CHNGSA/CHNGDOB since FY start, STATUS 'C'
+  07 check_07_final    GPW_PREMIUM_FY = MA+NB+RB+ARNB+ARRB + 4 change columns, STATUS 'D'
+  08 check_08_uin      UIN from azbj_product_uin, cover L139A01, term start in [start, NVL(end, SYSDATE)]
+Defaults agreed 2026-11-29: certificate as before the 14:10 moratorium update (CERT_FOR_CHECK); in 06 CHNGDOB wins
+when a scheme has both types; script 03's swallowed job errors assumed not to have happened in June.
+Not reproduced (exclude from parity): MOD1, STATUS (all 'D' at the end, as in Oracle), UPDATE_DATE.
+How to run (JupyterHub): paste the whole file into one cell, check RUN SETTINGS, run.
+"""
+import calendar
+import datetime as dt
+import getpass
+import time
+from decimal import Decimal, ROUND_HALF_UP, localcontext
+
+from pyspark.sql import SparkSession, Window
+from pyspark.sql import functions as F
+from pyspark.sql import types as T
+
+# ============================================================== RUN SETTINGS
+VALUATION_MONTH = "2026-06"          # YYYY-MM, must already be in step 0's run_params
+OUT_BASE = "s3a://sn-layer/silver/group_valuation/"   # same as steps 0, 1, 5
+FILE_FORMAT = "delta"
+STAGING = OUT_BASE + "staging/"
+CERT_FOR_CHECK = "PRE_MORATORIUM"    # or "POST_MORATORIUM" -- which certificate scripts 03 and 05 read
+UIN_SYSDATE = None                   # SYSDATE for an open UIN end date; None = run date 23:59:59
+S3_ACCESS_KEY = ""                   # leave blank: prompted, or the notebook's session is reused
+S3_SECRET_KEY = ""
+S3_ENDPOINT = "10.3.6.81"
+
+BRONZE = {
+    "cert":   "s3a://sn-layer/customer.azbj_certificate_policy/",
+    "cext":   "s3a://sn-layer/customer.azbj_certificate_policy_extn/",
+    "detail": "s3a://sn-layer/azbj_grp_upload_detail/",
+    "accext": "s3a://sn-layer/sn-layer/customer.azbj_grp_acc_ext/",
+    "pss":    "s3a://sn-layer/sn-layer/customer.azbj_grp_pol_serv_upld_summary/",
+    "psd":    "s3a://sn-layer/sn-layer/customer.azbj_grp_pol_serv_upld_detail/",
+    "uin":    "s3a://sn-layer/sn-layer/customer.azbj_product_uin/",     # CONFIRM the path
+    "logs":   "s3a://sn-layer/sn-layer/customer.azbj_grp_valuation_logs/",
+}
+DATE_STORAGE = {                     # (storage, column used to verify it) -- see claude/group_date_storage.md
+    "cert":   ("I", "RISK_COVERAGE_END_DATE"),
+    "cext":   ("NONE", None),
+    "detail": ("I", "UPLOAD_DATE"),
+    "accext": ("AUTO", "EFFECTIVE_DATE"),     # UPLOAD_DATE converted the same way (joined to the upload detail)
+    "pss":    ("AUTO", "PROCESS_DATE"),
+    "psd":    ("NONE", None),
+    "uin":    ("AUTO", "START_DATE"),
+}
+# ============================================================================
+
+# ============================================================ shared infra
+# (same code as the other group cells -- copied because the notebook cannot import other files)
+CONTROL = {
+    "run_params":  OUT_BASE + "control/run_params/",
+    "rates":       OUT_BASE + "control/rates/",
+    "logs":        OUT_BASE + "control/logs/",
+    "table_state": OUT_BASE + "control/table_state/",
+}
+
+NUM = T.DecimalType(38, 10)
+
+LOGS_SCHEMA = T.StructType([
+    T.StructField("VALUATION_MONTH", T.DateType()), T.StructField("LOG_ID", T.LongType()),
+    T.StructField("LOG_MESSAGE", T.StringType()), T.StructField("PROCESS_NAME", T.StringType()),
+    T.StructField("RUN_ID", T.StringType()),
+])
+
+def build_spark(app="Group_step0_control"):
+    """Reuses the notebook's session if one exists; sets the time zone either way."""
+    active = SparkSession.getActiveSession()
+    if active is not None:
+        active.conf.set("spark.sql.session.timeZone", "Asia/Kolkata")   # pitfalls A1
+        return active
+    b = SparkSession.builder.appName(app).config("spark.sql.session.timeZone", "Asia/Kolkata")
+    if FILE_FORMAT == "delta":
+        access = S3_ACCESS_KEY or getpass.getpass("S3 access key: ")
+        secret = S3_SECRET_KEY or getpass.getpass("S3 secret key: ")
+        b = (b.config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+              .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+              .config("spark.hadoop.fs.s3a.access.key", access)
+              .config("spark.hadoop.fs.s3a.secret.key", secret)
+              .config("spark.hadoop.fs.s3a.endpoint", S3_ENDPOINT)
+              .config("spark.hadoop.fs.s3a.path.style.access", "true")
+              .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
+              .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem"))
+    spark = b.getOrCreate()
+    spark.conf.set("spark.sql.session.timeZone", "Asia/Kolkata")   # pitfalls A1
+    return spark
+
+def read_tbl(spark, path):
+    """Source-read boundary: '' -> NULL on strings and nothing else. Never trim."""
+    df = spark.read.format(FILE_FORMAT).load(path)
+    for f in df.schema.fields:
+        if isinstance(f.dataType, T.StringType):
+            df = df.withColumn(f.name, F.when(F.col(f.name) == "", F.lit(None)).otherwise(F.col(f.name)))
+    return df
+
+def try_read(spark, path):
+    """None when the table is not there yet -- callers record NOT_AVAILABLE."""
+    try:
+        return read_tbl(spark, path)
+    except Exception:                                    # noqa: BLE001  path missing / not a table
+        return None
+
+def date_storage_of(df, col, sample=20000):
+    """'I', 'U' or None (not a pure-date column / empty / mixed), from the UTC time of day."""
+    tod = F.pmod(F.unix_timestamp(col), F.lit(86400))
+    rows = (df.where(F.col(col).isNotNull()).select(tod.alias("t")).limit(sample)
+              .groupBy("t").count().orderBy(F.desc("count")).collect())
+    if not rows:
+        return None
+    total = sum(r["count"] for r in rows)
+    top = rows[0]
+    if top["count"] < 0.99 * total:
+        return None
+    return {66600: "I", 0: "U"}.get(top["t"])
+
+def to_oracle_clock(df):
+    """Convention I -> U: every timestamp column becomes Oracle's own wall clock held as UTC."""
+    for f in df.schema.fields:
+        if isinstance(f.dataType, T.TimestampType):
+            df = df.withColumn(f.name, F.from_utc_timestamp(F.col(f.name), "Asia/Kolkata"))
+    return df
+
+def read_src(spark, path, conv, check_col, label=None):
+    """Read a bronze table with Oracle dates on Oracle's clock. Verifies the declared storage."""
+    df = read_tbl(spark, path)
+    seen = date_storage_of(df, check_col) if check_col else None
+    if conv == "AUTO":
+        if seen is None:
+            raise RuntimeError(f"{label or path}: cannot tell how dates are stored from {check_col}. "
+                               "Declare 'U' or 'I' in DATE_STORAGE.")
+        conv = seen
+    elif seen is not None and seen != conv:
+        raise RuntimeError(f"{label or path}: DATE_STORAGE says {conv!r} but {check_col} looks like {seen!r}. "
+                           "The bronze load changed -- review before running.")
+    return to_oracle_clock(df) if conv == "I" else df
+
+def log_msg(spark, vm, process, message, run_id=None):
+    """pkg3.valuation_logs. LOG_ID = next number within the valuation month."""
+    old = try_read(spark, CONTROL["logs"])
+    nxt = 1
+    if old is not None:
+        m = old.where(F.col("VALUATION_MONTH") == F.lit(vm)).agg(F.max("LOG_ID")).first()[0]
+        nxt = (m or 0) + 1
+    (spark.createDataFrame([(vm, nxt, str(message)[:4000], process, run_id)], LOGS_SCHEMA)
+          .withColumn("CREATION_DATE", F.current_timestamp())
+          .write.format(FILE_FORMAT).mode("append").save(CONTROL["logs"]))
+    print(f"[log {nxt}] {process}: {message}")
+
+def parse_month(txt):
+    return dt.datetime.strptime(txt, "%Y-%m").date()
+
+def load_run_params(spark, valuation_month):
+    """For later steps. valuation_month: date (first of month) or 'YYYY-MM'. Returns a dict of dates."""
+    vm = parse_month(valuation_month) if isinstance(valuation_month, str) else valuation_month
+    df = try_read(spark, CONTROL["run_params"])
+    rows = df.where(F.col("VALUATION_MONTH") == F.lit(vm)).collect() if df is not None else []
+    if len(rows) != 1:
+        raise RuntimeError(f"run_params has {len(rows)} rows for {vm}. Run group_step0_control.py first.")
+    return rows[0].asDict()
+
+def load_table_state(spark, valuation_month):
+    """For later steps: {(TABLE_NAME, ORACLE_STEP): BRONZE_STATE}."""
+    vm = parse_month(valuation_month) if isinstance(valuation_month, str) else valuation_month
+    df = try_read(spark, CONTROL["table_state"])
+    rows = df.where(F.col("VALUATION_MONTH") == F.lit(vm)).collect() if df is not None else []
+    return {(r["TABLE_NAME"], r["ORACLE_STEP"]): r["BRONZE_STATE"] for r in rows}
+
+def epoch(d):
+    if isinstance(d, dt.datetime):
+        return calendar.timegm(d.timetuple())
+    return calendar.timegm((d.year, d.month, d.day, 0, 0, 0))
+
+class Stage:
+    """with Stage(spark, vm, "STEP1", "build moratorium_data1") as st: ...; st.rows = n"""
+
+    def __init__(self, spark, vm, process, what, run_id=None):
+        self.spark, self.vm, self.process, self.what, self.run_id = spark, vm, process, what, run_id
+        self.rows = None
+        self.note = ""
+
+    def __enter__(self):
+        self.t0 = time.time()
+        print(f"[{time.strftime('%H:%M:%S')}] {self.process} | START {self.what}", flush=True)
+        return self
+
+    def __exit__(self, et, ev, tb):
+        secs = time.time() - self.t0
+        status = "FAILED " + type(ev).__name__ + ": " + str(ev)[:300] if et else "END"
+        msg = f"{status} {self.what} elapsed={secs:,.1f}s" + \
+              (f" rows={self.rows:,}" if self.rows is not None else "") + (f" {self.note}" if self.note else "")
+        print(f"[{time.strftime('%H:%M:%S')}] {self.process} | {msg}", flush=True)
+        try:
+            log_msg(self.spark, self.vm, self.process, msg, self.run_id)
+        except Exception as e:                       # noqa: BLE001  logging must never mask the real error
+            print("  (could not write log row:", e, ")")
+        return False
+
+def write_out(df, name, schema_cols=None):
+    """Final output: one write, columns in the given order."""
+    if schema_cols:
+        df = df.select(*schema_cols)
+    (df.write.format(FILE_FORMAT).mode("overwrite").option("overwriteSchema", "true")
+       .save(OUT_BASE + name + "/"))
+    return df.sparkSession.read.format(FILE_FORMAT).load(OUT_BASE + name + "/")
+
+def cert_for_pre_moratorium_jobs(cert, state):
+    """Certificate as Oracle saw it before 14:10, driven by step 0's flag."""
+    s = state.get(("azbj_certificate_policy", "MORATORIUM_UPDATE"))
+    if s == "PRE":
+        return cert
+    if s != "POST":
+        raise RuntimeError(f"azbj_certificate_policy moratorium state is {s!r}. Run step 0 / review before step 1.")
+    marked = F.col("ADD_INSRD_RELATION") == "ABC"
+    return (cert.withColumn("BASIC_LIFE_COVER_PREMIUM",
+                            F.when(marked, F.col("ACCRUED_GRATUITY")).otherwise(F.col("BASIC_LIFE_COVER_PREMIUM")))
+                .withColumn("LOAN_TENURE", F.when(marked, F.col("ACCRUED_LIABILITY")).otherwise(F.col("LOAN_TENURE")))
+                .withColumn("RISK_COVERAGE_END_DATE",
+                            F.when(marked, F.col("MEDICAL_SUB_DATE")).otherwise(F.col("RISK_COVERAGE_END_DATE"))))
+
+def stage_out(df, name):
+    """Materialise a reused intermediate once, then read it back (cuts lineage, no recompute)."""
+    (df.write.format(FILE_FORMAT).mode("overwrite").option("overwriteSchema", "true")
+       .save(STAGING + name + "/"))
+    return df.sparkSession.read.format(FILE_FORMAT).load(STAGING + name + "/")
+
+def _exact_div(num, den, dp):
+    if num is None or den is None:
+        return None
+    if den == 0:
+        raise ZeroDivisionError("ORA-01476 divisor is equal to zero")
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return (Decimal(num) / Decimal(den)).quantize(Decimal(1).scaleb(-dp), rounding=ROUND_HALF_UP)
+
+def exact_div(num_col, den, dp=10):
+    """Exact num/den rounded half-up to dp places. Used ONLY on aggregated (small) frames."""
+    f = F.udf(lambda n, d: _exact_div(n, d, dp), NUM)
+    return f(num_col, den if not isinstance(den, (int, Decimal)) else F.lit(den).cast(NUM))
+
+
+# ============================================================ from group_step5_gtln.py
+CERTIFICATE_DATA_COLS = ["SYSTEM_MPH_NO", "BASIC_SUM_INSURED", "ACCIDENTAL_DEATH_BENEFIT", "ACCIDENTAL_TPD_PPD",
+                         "TI_SUM_ASSURED", "CI_SUM_ASSURED", "NO_OF_MEMBERS", "PREMIUM_BASE_RIDER", "PREMIUM_ADB",
+                         "PREMIUM_TPD_PPD", "AVERAGE_AGE", "CI_PREMIUM", "TI_PREMIUM", "TI_RIDER_SA", "TI_RIDER_PREM",
+                         "CI_RIDER_SA", "CI_RIDER_PREM"]
+
+MPH_DATA_COLS = CERTIFICATE_DATA_COLS + [
+    "AGENT_CODE", "SCHEME_TYPE", "POLICY_BOND_TYPE", "CITY", "POLICY_HOLDER", "MPH_DOC", "TERM_START_DATE",
+    "RESERVES", "CI_RESERVE", "TPD_RESERVE", "TOTAL_OUTSTANDING_PERIOD", "AVERAGE_OUTSTANDING_PERIOD",
+    "REVERSAL_AMOUNT", "RELIANCE_MASTER_POLICY_NO", "GPW_PREMIUM_FY", "FUP_BLANK_COUNT", "BOOKING_FREQUENCY",
+    "MOD1", "NO_OF_DEATHS", "CLAIM_SUMASSURED", "VERTICAL_ID", "CHANNEL_CODE", "GPW_MA", "GPW_NB", "GPW_RB",
+    "GPW_ARNB", "GPW_ARRB", "GPW_CHANGE_SA_FIRSTYEAR", "GPW_CHANGE_SA_RENEWALYEAR", "GPW_CHANGE_DOB_FIRSTYEAR",
+    "GPW_CHANGE_DOB_RENEWALYEAR", "GPW_MD", "TI_RIDER_RESERVE", "CI_RIDER_RESERVE"]
+
+MPH_STRING = {"SYSTEM_MPH_NO", "AGENT_CODE", "SCHEME_TYPE", "POLICY_BOND_TYPE", "CITY", "POLICY_HOLDER",
+              "RELIANCE_MASTER_POLICY_NO", "BOOKING_FREQUENCY", "VERTICAL_ID", "CHANNEL_CODE"}
+
+MPH_TS = {"MPH_DOC", "TERM_START_DATE"}
+
+def mph_type(c):
+    return T.StringType() if c in MPH_STRING else T.TimestampType() if c in MPH_TS else NUM
+
+DAYS_PER_YEAR = Decimal("365.25")
+
+SECS_PER_DAY = 86400
+
+CEXT_RIDER_COLS = ["ACCEL_CRIT_ILLNESS_RIDER_PREM", "TI_RIDER_PREM", "CI_RIDER_PREM"]
+
+RESERVE_SUMS = ["_p", "_ci", "_tpd", "_ti", "_cin"]
+
+def _reserves(groups):
+    """Exact per-scheme totals from (secs, n, sums) groups of members with a positive outstanding duration.
+    Oracle per member: dur = (RCED + 1) - valuation date (days, a fraction if a time is present);
+    reserve = dur * premium / 365.25, summed. Here: SUM over groups of secs * S / (86400 * 365.25), exact."""
+    with localcontext() as ctx:
+        ctx.prec = 60
+        den = Decimal(SECS_PER_DAY) * DAYS_PER_YEAR
+        tot = [Decimal(0)] * 5
+        out_secs = Decimal(0)
+        for g in groups or []:
+            sec = Decimal(g["secs"])
+            out_secs += sec * Decimal(g["n"])
+            for k, c in enumerate(RESERVE_SUMS):
+                tot[k] += sec * Decimal(g[c] if g[c] is not None else 0)
+        q2, q10 = Decimal("0.01"), Decimal("1E-10")
+        r = [t / den for t in tot]
+        return (r[0].quantize(q2, ROUND_HALF_UP), r[1].quantize(q10, ROUND_HALF_UP), r[2].quantize(q10, ROUND_HALF_UP),
+                r[3].quantize(q10, ROUND_HALF_UP), r[4].quantize(q10, ROUND_HALF_UP),
+                (out_secs / Decimal(SECS_PER_DAY)).quantize(q10, ROUND_HALF_UP))
+
+RESERVE_OUT = ["RESERVES", "CI_RESERVE", "TPD_RESERVE", "TI_RIDER_RESERVE", "CI_RIDER_RESERVE", "TOTAL_OUTSTANDING_PERIOD"]
+
+reserves_udf = F.udf(_reserves, T.StructType([T.StructField(c, NUM) for c in RESERVE_OUT]))
+
+def build_reserves_data5(driven, cert_pre, cext, val):
+    """gtln_mph_data5(valuation date), per driven scheme:
+      members = certificate POLICY_STATUS IN ('N','R') AND RISK_COVERAGE_END_DATE IS NOT NULL
+      per member: premium = NVL(basic,0), tpd = NVL(TPD_PPD_COVER_PREMIUM,0);
+        rider premiums from azbj_certificate_policy_extn by (scheme, member code) with SELECT INTO --
+        no row or more than one row -> WHEN OTHERS -> all 0; one row -> NVL(ACCEL_CRIT..,0), NVL(TI_RIDER_PREM,0),
+        NVL(CI_RIDER_PREM,0)
+        dur = RCED + 1 - valuation date; if dur > 0: reserve parts = dur * prem / 365.25, else 0 and dur 0
+      RESERVES = ROUND(sum,2); CI/TPD/TI_RIDER/CI_RIDER reserves and TOTAL_OUTSTANDING_PERIOD unrounded
+      (here: exact, half-up at 10 dp -- the width of our decimal type);
+      FUP_BLANK_COUNT = COUNT of N/R members with RCED NULL.
+    A driven scheme with no qualifying member gets 0 everywhere."""
+    z = F.lit(0).cast(NUM)
+    act = cert_pre.where(F.col("POLICY_STATUS").isin("N", "R")).join(F.broadcast(driven.withColumnRenamed(
+        "SYSTEM_MPH_NO", "MASTER_POLICY_NO")), "MASTER_POLICY_NO", "left_semi")
+    blank = (act.where(F.col("RISK_COVERAGE_END_DATE").isNull()).groupBy(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO"))
+                .agg(F.count(F.lit(1)).cast(NUM).alias("FUP_BLANK_COUNT")))
+    one = (cext.groupBy("MASTER_POLICY_NO", "MEMBER_CODE")
+               .agg(F.count(F.lit(1)).alias("_n"), *[F.first(c).alias(c) for c in CEXT_RIDER_COLS])
+               .where(F.col("_n") == 1)
+               .select("MASTER_POLICY_NO", "MEMBER_CODE",
+                       *[F.coalesce(F.col(c).cast(NUM), z).alias(c) for c in CEXT_RIDER_COLS]))
+    secs = (F.unix_timestamp("RISK_COVERAGE_END_DATE") + F.lit(SECS_PER_DAY) - F.lit(epoch(val))).cast("long")
+    m = (act.where(F.col("RISK_COVERAGE_END_DATE").isNotNull())
+            .withColumn("secs", secs).where(F.col("secs") > 0)
+            .join(one, ["MASTER_POLICY_NO", "MEMBER_CODE"], "left")
+            .select("MASTER_POLICY_NO", "secs",
+                    F.coalesce(F.col("BASIC_LIFE_COVER_PREMIUM").cast(NUM), z).alias("_p"),
+                    F.coalesce(F.col("ACCEL_CRIT_ILLNESS_RIDER_PREM"), z).alias("_ci"),
+                    F.coalesce(F.col("TPD_PPD_COVER_PREMIUM").cast(NUM), z).alias("_tpd"),
+                    F.coalesce(F.col("TI_RIDER_PREM"), z).alias("_ti"),
+                    F.coalesce(F.col("CI_RIDER_PREM"), z).alias("_cin")))
+    g = (m.groupBy("MASTER_POLICY_NO", "secs")                                    # members sharing a duration
+          .agg(F.count(F.lit(1)).alias("n"), *[F.sum(c).alias(c) for c in RESERVE_SUMS])
+          .groupBy(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO"))
+          .agg(F.collect_list(F.struct("secs", "n", *RESERVE_SUMS)).alias("_g")))
+    out = (driven.join(g, "SYSTEM_MPH_NO", "left").join(blank, "SYSTEM_MPH_NO", "left")
+                 .withColumn("_r", reserves_udf(F.col("_g"))))
+    return out.select("SYSTEM_MPH_NO", *[F.col("_r." + c).alias(c) for c in RESERVE_OUT],
+                      F.coalesce(F.col("FUP_BLANK_COUNT"), z).alias("FUP_BLANK_COUNT"))
+
+
+# ============================================================ 5_GTLN_01 .. 08 -> MPH_DATA_CHECK
+PROCESS = "STEP5_CHECK"
+CHECK_EXTRA = ["UIN", "GPW_TR", "STATUS", "UPDATE_DATE"]        # ALTER TABLE ADD in script 01
+CHECK_COLS = MPH_DATA_COLS + CHECK_EXTRA
+# 01: INSERT INTO mph_data_check (<list>) SELECT <list> FROM azbj_gtln_member_data -- target <- source
+MEMBER_INSERT = {c: c for c in [
+    "SYSTEM_MPH_NO", "BASIC_SUM_INSURED", "ACCIDENTAL_DEATH_BENEFIT", "ACCIDENTAL_TPD_PPD", "NO_OF_MEMBERS",
+    "PREMIUM_BASE_RIDER", "PREMIUM_ADB", "PREMIUM_TPD_PPD", "TI_RIDER_SA", "CI_RIDER_SA", "AGENT_CODE", "SCHEME_TYPE",
+    "CITY", "POLICY_HOLDER", "TERM_START_DATE", "RESERVES", "CI_RESERVE", "TPD_RESERVE", "TOTAL_OUTSTANDING_PERIOD",
+    "REVERSAL_AMOUNT", "GPW_PREMIUM_FY", "FUP_BLANK_COUNT", "BOOKING_FREQUENCY", "NO_OF_DEATHS", "VERTICAL_ID",
+    "CHANNEL_CODE", "GPW_MA", "GPW_NB", "GPW_RB", "GPW_ARNB", "GPW_ARRB", "GPW_CHANGE_SA_FIRSTYEAR",
+    "GPW_CHANGE_SA_RENEWALYEAR", "GPW_CHANGE_DOB_FIRSTYEAR", "GPW_CHANGE_DOB_RENEWALYEAR", "TI_RIDER_RESERVE",
+    "CI_RIDER_RESERVE", "POLICY_BOND_TYPE", "TI_SUM_ASSURED", "CI_SUM_ASSURED", "MPH_DOC", "CI_PREMIUM",
+    "TI_PREMIUM", "TI_RIDER_PREM", "CI_RIDER_PREM", "RELIANCE_MASTER_POLICY_NO", "CLAIM_SUMASSURED", "GPW_MD"]}
+MEMBER_INSERT["AVERAGE_OUTSTANDING_PERIOD"] = "AVG_OUTSTANDING_PERIOD"
+GPW_ZERO_COLS = ["GPW_MA", "GPW_NB", "GPW_RB", "GPW_ARNB", "GPW_ARRB", "GPW_MD", "GPW_TR", "GPW_CHANGE_SA_FIRSTYEAR",
+                 "GPW_CHANGE_SA_RENEWALYEAR", "GPW_CHANGE_DOB_FIRSTYEAR", "GPW_CHANGE_DOB_RENEWALYEAR", "GPW_PREMIUM_FY"]
+# 03
+CHECK03_RECORD_STATUS = ["PROCESSED", "ACC PASSED", "ACC NOT PASSED"]
+CHECK03_TYPE_COL = {"MA": "GPW_MA", "NB": "GPW_NB", "RB": "GPW_RB", "ARNB": "GPW_ARNB", "ARRB": "GPW_ARRB",
+                    "MD": "GPW_MD", "TR": "GPW_TR"}           # any other upload type: STATUS 'A', nothing added
+DETAIL_PREM = ["BASIC_LIFE_COVER_PREMIUM", "ADB_PREMIUM", "TPD_PPD_PREMIUM", "ILLNESS_RIDER_PREMIUM",
+               "ACCEL_CRIT_ILLNESS_RIDER_PREM", "TI_RIDER_PREM", "CI_RIDER_PREM"]
+# (current value, backup value) -- "b." = certificate, "c." = certificate extension, exactly as script 03 writes it
+MD_PAIRS = [("b.BASIC_LIFE_COVER_PREMIUM", "b.BASIC_LIFE_COVER_PREMIUM_MD"), ("b.ADB_PREMIUM", "b.ADB_PREMIUM_MD"),
+            ("b.TPD_PPD_COVER_PREMIUM", "b.TPD_PPD_COVER_PREMIUM_MD"), ("c.ILLNESS_RIDER_PREMIUM", "b.ILLNESS_RIDER_PREMIUM_MD"),
+            ("c.ACCEL_CRIT_ILLNESS_RIDER_PREM", "b.ACC_CRIT_ILL_RIDER_PREM_MD"), ("c.TI_RIDER_PREM", "b.TI_RIDER_PREMIUM_MD"),
+            ("c.CI_RIDER_PREM", "b.CI_RIDER_PREMIUM_MD")]
+TR_PAIRS = [("b.BASIC_LIFE_COVER_PREMIUM", "b.BASIC_LIFE_COVER_PREM_TR"), ("b.ADB_PREMIUM", "b.ADB_PREM_TR"),
+            ("b.TPD_PPD_COVER_PREMIUM", "b.TPD_PPD_COVER_PREM_TR"), ("c.ILLNESS_RIDER_PREMIUM", "c.ILLNESS_RIDER_PREM_TR"),
+            ("c.ACCEL_CRIT_ILLNESS_RIDER_PREM", "c.ACC_CRIT_ILL_RIDER_PREM_TR"), ("c.TI_RIDER_PREM", "c.TI_RIDER_PREM_TR"),
+            ("c.CI_RIDER_PREM", "c.CI_RIDER_PREM_TR")]
+CERT_COLS_CHECK = sorted({x[2:] for p in MD_PAIRS + TR_PAIRS for x in p if x.startswith("b.")} |
+                         {"MASTER_POLICY_NO", "MEMBER_CODE", "POLICY_STATUS", "RISK_COVERAGE_END_DATE", "TPD_PPD_COVER_PREMIUM",
+                          "ADD_INSRD_RELATION", "ACCRUED_GRATUITY", "ACCRUED_LIABILITY", "MEDICAL_SUB_DATE", "LOAN_TENURE"})
+CEXT_COLS_CHECK = sorted({x[2:] for p in MD_PAIRS + TR_PAIRS for x in p if x.startswith("c.")} |
+                         {"MASTER_POLICY_NO", "MEMBER_CODE", "ILLNESS_RIDER_PREMIUM", "ACCEL_CRIT_ILLNESS_RIDER_PREM",
+                          "TI_RIDER_PREM", "CI_RIDER_PREM"})
+# 06
+CHANGE06_TYPES = ["CHNGSA", "CHNGDOB"]
+CHANGE06_WINNER = "CHNGDOB"     # both types write GPW_CHANGE_SA_FIRSTYEAR; Oracle's order between them is undefined
+CHANGE06_NEW = ["NEW_ADB_PREMIUM", "NEW_TPD_PREMIUM", "NEW_ACI_PREMIUM", "NEW_TI_PREMIUM", "NEW_TI_RIDER_PREMIUM",
+                "NEW_CI_RIDER_PREMIUM"]
+# 08
+UIN_COVER_CODE = "L139A01"
+
+
+def chk_type(c):
+    if c == "UPDATE_DATE":
+        return T.TimestampType()
+    if c in ("UIN", "STATUS"):
+        return T.StringType()
+    return NUM if c == "GPW_TR" else mph_type(c)
+
+
+def conform_check(df):
+    have = {c.upper(): c for c in df.columns}
+    return df.select(*[(F.col(have[c]) if c in have else F.lit(None)).cast(chk_type(c)).alias(c) for c in CHECK_COLS])
+
+
+def hold_chk(df):
+    """MPH_DATA_CHECK between scripts: in memory, lineage cut (Oracle updates the table in place)."""
+    return conform_check(df).localCheckpoint(eager=True)
+
+
+def set_by_scheme(chk, vals, status=None):
+    """UPDATE mph_data_check SET <vals> [, status = s] WHERE system_mph_no = <scheme>: every row of the scheme."""
+    cols = [c for c in vals.columns if c != "SYSTEM_MPH_NO"]
+    v = vals.withColumn("_hit", F.lit(True))
+    j = chk.join(v.select("SYSTEM_MPH_NO", "_hit", *[F.col(c).alias("_n_" + c) for c in cols]), "SYSTEM_MPH_NO", "left")
+    for c in cols:
+        j = j.withColumn(c, F.when(F.col("_hit"), F.col("_n_" + c)).otherwise(F.col(c)))
+    if status is not None:
+        j = j.withColumn("STATUS", F.when(F.col("_hit"), F.lit(status)).otherwise(F.col("STATUS")))
+    return conform_check(j)
+
+
+def scheme_keys(chk):
+    return chk.select("SYSTEM_MPH_NO").where(F.col("SYSTEM_MPH_NO").isNotNull()).distinct()
+
+
+def need_cols(df, cols, what):
+    miss = [c for c in cols if c not in df.columns]
+    if miss:
+        raise RuntimeError(f"{what}: columns missing in bronze: {miss}")
+
+
+# ---------------------------------------------------------------- 01
+def check_01_create(mph, member):
+    """CREATE TABLE mph_data_check AS SELECT * FROM mph_data; INSERT the GTLN member rows (column list of
+    script 01; AVERAGE_AGE and MOD1 are not in it -> NULL); ADD UIN, GPW_TR, STATUS, UPDATE_DATE;
+    DELETE WHERE scheme_type = 'PMJJ' (a NULL scheme type is kept); MOD1 = ROWNUM (not reproduced)."""
+    need_cols(member, list(MEMBER_INSERT.values()), "azbj_gtln_member_data")
+    a = conform_check(mph.withColumn("MOD1", F.lit(None)))
+    b = conform_check(member.select(*[F.col(s).alias(t) for t, s in MEMBER_INSERT.items()]))
+    u = a.unionByName(b)
+    return u.where(~(F.col("SCHEME_TYPE") == "PMJJ") | F.col("SCHEME_TYPE").isNull())
+
+
+# ---------------------------------------------------------------- 02
+def check_02_zero(chk):
+    """Every GPW column (incl. MD, TR, GPW_PREMIUM_FY) = 0, STATUS = NULL, for every row."""
+    z = F.lit(0).cast(NUM)
+    out = chk
+    for c in GPW_ZERO_COLS:
+        out = out.withColumn(c, z)
+    return conform_check(out.withColumn("STATUS", F.lit(None).cast("string")))
+
+
+# ---------------------------------------------------------------- 03
+def _r2(c):
+    return F.coalesce(F.round(F.col(c).cast(NUM), 2), F.lit(0).cast(NUM))
+
+
+def build_check03_gpw(keys, detail, cert, cext, acc_ext, fy_start):
+    """Script 03 (120 jobs, cursor over STATUS NULL rows = all rows after 02). Per scheme:
+         FROM azbj_grp_upload_detail a, azbj_certificate_policy b, azbj_certificate_policy_extn c,
+              (SELECT batch_id, effective_date, master_policy_no, upload_date, event_type_code FROM azbj_grp_acc_ext
+                WHERE master_policy_no = scheme AND effective_date >= <FY start>) e
+         WHERE a.upload_type = e.event_type_code AND a.upload_date = e.upload_date AND a/b/c/e on scheme,
+               a/b/c on member code, a.record_status IN ('PROCESSED','ACC PASSED','ACC NOT PASSED')
+         GROUP BY a.master_policy_no, a.upload_type
+       V = MD: SUM of (ROUND(current,2) - ROUND(_MD backup,2)) over 7 premiums;
+           TR: same with the _TR backups;  other types: SUM(ROUND(NVL-sum of the 7 upload premiums, 2)).
+       Comma join: every matching account-extension row, certificate row and extension row multiplies.
+    Returns (per scheme+type values, per scheme additions frame)."""
+    need_cols(detail, ["MASTER_POLICY_NO", "MEMBER_CODE", "UPLOAD_TYPE", "UPLOAD_DATE", "RECORD_STATUS"] + DETAIL_PREM,
+              "azbj_grp_upload_detail")
+    e = (acc_ext.where(F.unix_timestamp("EFFECTIVE_DATE") >= F.lit(epoch(fy_start)))
+                .join(F.broadcast(keys.withColumnRenamed("SYSTEM_MPH_NO", "MASTER_POLICY_NO")), "MASTER_POLICY_NO", "left_semi")
+                .select("MASTER_POLICY_NO", F.col("EVENT_TYPE_CODE").alias("UPLOAD_TYPE"), "UPLOAD_DATE"))
+    a = (detail.where(F.col("RECORD_STATUS").isin(*CHECK03_RECORD_STATUS))
+               .select("MASTER_POLICY_NO", "MEMBER_CODE", "UPLOAD_TYPE", "UPLOAD_DATE", *DETAIL_PREM)
+               .join(F.broadcast(e), ["MASTER_POLICY_NO", "UPLOAD_TYPE", "UPLOAD_DATE"]))
+    b = cert.select("MASTER_POLICY_NO", "MEMBER_CODE",
+                    *[F.col(c).alias("b_" + c) for c in sorted({x[2:] for p in MD_PAIRS + TR_PAIRS for x in p if x[0] == "b"})])
+    c = cext.select("MASTER_POLICY_NO", "MEMBER_CODE",
+                    *[F.col(x).alias("c_" + x) for x in sorted({x[2:] for p in MD_PAIRS + TR_PAIRS for x in p if x[0] == "c"})])
+    j = a.join(b, ["MASTER_POLICY_NO", "MEMBER_CODE"]).join(c, ["MASTER_POLICY_NO", "MEMBER_CODE"])
+    col = lambda x: x.replace(".", "_", 1)                                         # noqa: E731
+    md = sum((_r2(col(cur)) - _r2(col(bak)) for cur, bak in MD_PAIRS), F.lit(0).cast(NUM))
+    tr = sum((_r2(col(cur)) - _r2(col(bak)) for cur, bak in TR_PAIRS), F.lit(0).cast(NUM))
+    other = F.round(sum((F.coalesce(F.col(x).cast(NUM), F.lit(0).cast(NUM)) for x in DETAIL_PREM), F.lit(0).cast(NUM)), 2)
+    val = F.when(F.col("UPLOAD_TYPE") == "MD", md).when(F.col("UPLOAD_TYPE") == "TR", tr).otherwise(other)
+    per_type = (j.groupBy("MASTER_POLICY_NO", "UPLOAD_TYPE").agg(F.sum(val.cast(NUM)).cast(NUM).alias("V_PREMIUM"))
+                 .withColumnRenamed("MASTER_POLICY_NO", "SYSTEM_MPH_NO"))
+    adds = (per_type.groupBy("SYSTEM_MPH_NO")
+                    .agg(*[F.sum(F.when(F.col("UPLOAD_TYPE") == t, F.col("V_PREMIUM"))).alias("_add_" + c)
+                           for t, c in CHECK03_TYPE_COL.items()]))
+    return per_type, adds
+
+
+def check_03_apply(chk, adds):
+    """UPDATE ... SET <type col> = NVL(col,0) + V (other columns NVL(col,0)), status = 'A' -- per (scheme, type).
+    Each scheme is added once (see the duplicate-row note printed at run time)."""
+    z = F.lit(0).cast(NUM)
+    j = chk.join(adds.withColumn("_hit", F.lit(True)), "SYSTEM_MPH_NO", "left")
+    for t, c in CHECK03_TYPE_COL.items():
+        j = j.withColumn(c, F.when(F.col("_hit"), F.coalesce(F.col(c), z) + F.coalesce(F.col("_add_" + c), z)).otherwise(F.col(c)))
+    j = j.withColumn("STATUS", F.when(F.col("_hit"), F.lit("A")).otherwise(F.col("STATUS")))
+    return conform_check(j)
+
+
+# ---------------------------------------------------------------- 04
+def check_04_tr(chk, acc_ext):
+    """UPDATE mph_data_check a SET gpw_tr = (SELECT amount FROM azbj_grp_acc_ext b WHERE scheme AND event 'TR')
+       WHERE EXISTS (same). No date filter. A scheme with 2+ TR rows -> ORA-01427: the whole UPDATE fails and
+       nothing changes (reproduced, with a warning). Returns (frame, note)."""
+    tr = (acc_ext.where(F.col("EVENT_TYPE_CODE") == "TR")
+                 .join(F.broadcast(scheme_keys(chk).withColumnRenamed("SYSTEM_MPH_NO", "MASTER_POLICY_NO")),
+                       "MASTER_POLICY_NO", "left_semi")
+                 .groupBy(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO"))
+                 .agg(F.count(F.lit(1)).alias("_n"), F.first("AMOUNT").cast(NUM).alias("GPW_TR")).cache())
+    multi = tr.where("_n > 1")
+    if multi.limit(1).count():
+        print("   !! script 04: schemes with more than one TR row (Oracle raises ORA-01427, the UPDATE fails, "
+              "GPW_TR keeps script 03's values):")
+        multi.show(50, False)
+        return chk, f"FAILED as in Oracle (ORA-01427): {multi.count()} schemes with 2+ TR rows; no row changed"
+    n = tr.count()
+    return set_by_scheme(chk, tr.select("SYSTEM_MPH_NO", "GPW_TR")), f"schemes with a TR row={n}"
+
+
+# ---------------------------------------------------------------- 05
+def check_05_reserves(chk, cert, cext, val):
+    """Script 05: data5's reserve loop over EVERY row of mph_data_check (no master-contract driver), valuation date
+    TRUNC(SYSDATE,'MM') - 1 = run_params VALUATION_DATE. Sets RESERVES, TOTAL_OUTSTANDING_PERIOD, CI/TI_RIDER/
+    CI_RIDER/TPD reserves, status 'B'. FUP_BLANK_COUNT is NOT updated."""
+    res = build_reserves_data5(scheme_keys(chk), cert, cext, val).drop("FUP_BLANK_COUNT")
+    return set_by_scheme(chk, res, status="B")
+
+
+# ---------------------------------------------------------------- 06
+def owner_of(col, pss, psd):
+    """Which table an unprefixed column belongs to (Oracle: both -> ORA-00918, neither -> ORA-00904)."""
+    a, b = col in pss.columns, col in psd.columns
+    return "pss" if a and not b else "psd" if b and not a else ("both" if a else "none")
+
+
+def build_check06_change(chk, pss, psd, fy_start):
+    """Script 06:
+         SELECT b.master_policy_no, b.request_type, SUM((NVL(new_life_premium,0) - NVL(life_premium,0)) + NVL(new_adb..)
+                + ... + NVL(new_ci_rider_premium,0))
+         FROM azbj_grp_pol_serv_upld_summary a, azbj_grp_pol_serv_upld_detail b, mph_data_check c
+         WHERE a.master_policy_no = c.system_mph_no AND TRUNC(a.process_date) >= <FY start>
+           AND process_opus_date >= <FY start> AND a.serv_request_status = 'P'
+           AND a.request_type IN ('CHNGSA','CHNGDOB') AND a.request_id = b.request_id
+         GROUP BY b.master_policy_no, b.request_type
+       then per row: SET gpw_change_sa_firstyear = premium (overwrite), status 'C'.
+       c multiplies: a scheme with two mph_data_check rows doubles its premium.
+    Returns (frame SYSTEM_MPH_NO -> GPW_CHANGE_SA_FIRSTYEAR, per scheme+type frame, note)."""
+    unpref = ["NEW_LIFE_PREMIUM", "LIFE_PREMIUM"] + CHANGE06_NEW + ["PROCESS_OPUS_DATE"]
+    own = {c: owner_of(c, pss, psd) for c in unpref}
+    bad = {c: o for c, o in own.items() if o in ("both", "none")}
+    if bad:
+        return None, None, (f"columns {bad} are ambiguous or missing: Oracle's block does not compile -> no update "
+                            "(GPW_CHANGE_SA_FIRSTYEAR stays 0). CHECK the bronze columns.")
+    need_cols(pss, ["MASTER_POLICY_NO", "PROCESS_DATE", "SERV_REQUEST_STATUS", "REQUEST_TYPE", "REQUEST_ID"],
+              "azbj_grp_pol_serv_upld_summary")
+    need_cols(psd, ["MASTER_POLICY_NO", "REQUEST_TYPE", "REQUEST_ID"], "azbj_grp_pol_serv_upld_detail")
+    e_fy = F.lit(epoch(fy_start))
+    a = pss.select(F.col("MASTER_POLICY_NO").alias("a_mph"), F.col("PROCESS_DATE").alias("a_pd"),
+                   F.col("SERV_REQUEST_STATUS").alias("a_st"), F.col("REQUEST_TYPE").alias("a_rt"),
+                   F.col("REQUEST_ID").alias("a_rid"), *[F.col(c) for c in unpref if own[c] == "pss"])
+    b = psd.select(F.col("MASTER_POLICY_NO").alias("b_mph"), F.col("REQUEST_TYPE").alias("b_rt"),
+                   F.col("REQUEST_ID").alias("b_rid"), *[F.col(c) for c in unpref if own[c] == "psd"])
+    c = chk.select(F.col("SYSTEM_MPH_NO").alias("a_mph")).where(F.col("a_mph").isNotNull())     # all rows
+    a = (a.where((F.unix_timestamp("a_pd") >= e_fy) & (F.col("a_st") == "P") & F.col("a_rt").isin(*CHANGE06_TYPES))
+          .join(F.broadcast(c.distinct()), "a_mph", "left_semi"))
+    j = a.join(b, a.a_rid == b.b_rid).where(F.unix_timestamp("PROCESS_OPUS_DATE") >= e_fy).join(c, "a_mph")
+    z = F.lit(0).cast(NUM)
+    nv = lambda x: F.coalesce(F.col(x).cast(NUM), z)                               # noqa: E731
+    prem = (nv("NEW_LIFE_PREMIUM") - nv("LIFE_PREMIUM")) + sum((nv(x) for x in CHANGE06_NEW), z)
+    per = (j.groupBy(F.col("b_mph").alias("SYSTEM_MPH_NO"), F.col("b_rt").alias("REQUEST_TYPE"))
+            .agg(F.sum(prem).cast(NUM).alias("PREMIUM")).where(F.col("SYSTEM_MPH_NO").isNotNull()).cache())
+    rank = F.when(F.col("REQUEST_TYPE") == CHANGE06_WINNER, 1).otherwise(0)
+    w = Window.partitionBy("SYSTEM_MPH_NO").orderBy(rank.desc(), F.col("REQUEST_TYPE").desc_nulls_last())
+    win = (per.withColumn("_k", F.row_number().over(w)).where("_k = 1")
+              .select("SYSTEM_MPH_NO", F.col("PREMIUM").alias("GPW_CHANGE_SA_FIRSTYEAR")))
+    both = per.groupBy("SYSTEM_MPH_NO").count().where("count > 1").count()
+    return win, per, (f"PROCESS_OPUS_DATE from {own['PROCESS_OPUS_DATE']}; schemes updated={win.count()}; "
+                      f"schemes with more than one request type (last write undefined, {CHANGE06_WINNER} used)={both}")
+
+
+# ---------------------------------------------------------------- 07
+def check_07_final(chk):
+    """GPW_PREMIUM_FY = NVL-sum of MA, NB, RB, ARNB, ARRB and the four change columns (not MD, not TR); status 'D'."""
+    z = F.lit(0).cast(NUM)
+    cols = ["GPW_MA", "GPW_NB", "GPW_RB", "GPW_ARNB", "GPW_ARRB", "GPW_CHANGE_SA_FIRSTYEAR",
+            "GPW_CHANGE_SA_RENEWALYEAR", "GPW_CHANGE_DOB_FIRSTYEAR", "GPW_CHANGE_DOB_RENEWALYEAR"]
+    return conform_check(chk.withColumn("GPW_PREMIUM_FY", sum((F.coalesce(F.col(c), z) for c in cols), z))
+                            .withColumn("STATUS", F.lit("D")))
+
+
+# ---------------------------------------------------------------- 08
+def check_08_uin(chk, uin, sysdate):
+    """UPDATE mph_data_check a SET uin = (SELECT b.uin FROM azbj_product_uin b
+         WHERE a.term_start_date BETWEEN b.start_date AND NVL(b.end_date, SYSDATE) AND b.cover_code = 'L139A01')
+       Every row: no match -> NULL; a row with 2+ matches -> ORA-01427, the whole UPDATE fails (UIN stays NULL)."""
+    if uin is None:
+        return chk, "azbj_product_uin NOT IN BRONZE: UIN left NULL -- rerun when loaded"
+    need_cols(uin, ["UIN", "START_DATE", "END_DATE", "COVER_CODE"], "azbj_product_uin")
+    u = uin.where(F.col("COVER_CODE") == UIN_COVER_CODE).select(
+        F.unix_timestamp("START_DATE").alias("_s"),
+        F.coalesce(F.unix_timestamp("END_DATE"), F.lit(epoch(sysdate))).alias("_e"), F.col("UIN").alias("_uin"))
+    t = chk.select("TERM_START_DATE").distinct().withColumn("_t", F.unix_timestamp("TERM_START_DATE"))
+    m = (t.join(F.broadcast(u), (F.col("_t") >= F.col("_s")) & (F.col("_t") <= F.col("_e")))
+          .groupBy("TERM_START_DATE").agg(F.count(F.lit(1)).alias("_n"), F.first("_uin").alias("_u")).cache())
+    multi = m.where("_n > 1")
+    if multi.limit(1).count():
+        print("   !! script 08: term start dates matching more than one UIN row (Oracle ORA-01427, UPDATE fails):")
+        multi.show(20, False)
+        return chk, "FAILED as in Oracle (ORA-01427): UIN left NULL"
+    j = chk.drop("UIN").join(m.select("TERM_START_DATE", F.col("_u").cast("string").alias("UIN")), "TERM_START_DATE", "left")
+    return conform_check(j), f"term start dates with a UIN={m.count()}"
+
+
+# ================================================================== main
+def main():
+    spark = build_spark("Group_step5_gtln_check")
+    p = load_run_params(spark, VALUATION_MONTH)
+    state = load_table_state(spark, VALUATION_MONTH)
+    vm, rid, val, fy = p["VALUATION_MONTH"], p["RUN_ID"], p["VALUATION_DATE"], p["GTLN_SCRIPT_FY_START"]
+    S = lambda what: Stage(spark, vm, PROCESS, what, rid)              # noqa: E731
+    rd = lambda k: read_src(spark, BRONZE[k], *DATE_STORAGE[k], label=k)   # noqa: E731
+    print(f"run_params: valuation month {vm}, valuation date {val}, script FY start {fy}, run date {p['RUN_DATE']}")
+    if fy is None:
+        raise ValueError("run_params GTLN_SCRIPT_FY_START is NULL -- rerun step 0")
+
+    with S("01 create MPH_DATA_CHECK = mph_data + azbj_gtln_member_data, PMJJ deleted") as st:
+        mph = spark.read.format(FILE_FORMAT).load(OUT_BASE + "mph_data/")
+        member = spark.read.format(FILE_FORMAT).load(OUT_BASE + "azbj_gtln_member_data/")
+        n_mph, n_mem = mph.count(), member.count()
+        chk = hold_chk(check_01_create(mph, member))
+        st.rows = chk.count()
+        dup = chk.groupBy("SYSTEM_MPH_NO").count().where("count > 1").cache()
+        n_dup = dup.count()
+        st.note = f"mph_data rows={n_mph}, member data rows={n_mem}, after PMJJ delete={st.rows}; schemes on 2+ rows={n_dup}"
+        if n_dup:
+            print("   schemes on more than one row (in both sources). Scripts 03/06 then depend on Oracle's job timing; "
+                  "03 adds once here, 06 multiplies as its join does:")
+            dup.show(20, False)
+    log_msg(spark, vm, "GTLN_CHECK_01", f"COMPLETED rows={st.rows}", rid)
+    keys = scheme_keys(chk).cache()
+
+    with S("02 GPW columns = 0") as st:
+        chk = hold_chk(check_02_zero(chk))
+        st.rows = chk.count()
+    log_msg(spark, vm, "GTLN_CHECK_02", "COMPLETED", rid)
+
+    with S(f"stage certificate for scripts 03/05 ({CERT_FOR_CHECK})") as st:
+        cert = rd("cert")
+        need_cols(cert, CERT_COLS_CHECK, "azbj_certificate_policy")
+        cert = cert.select(*CERT_COLS_CHECK).join(F.broadcast(keys.withColumnRenamed("SYSTEM_MPH_NO", "MASTER_POLICY_NO")),
+                                                  "MASTER_POLICY_NO", "left_semi")
+        if CERT_FOR_CHECK == "PRE_MORATORIUM":
+            cert = cert_for_pre_moratorium_jobs(cert, state)
+        elif CERT_FOR_CHECK == "POST_MORATORIUM":
+            if state.get(("azbj_certificate_policy", "MORATORIUM_UPDATE")) != "POST":
+                raise RuntimeError("POST_MORATORIUM asked but bronze certificate is not post-update; run step 4 first")
+        else:
+            raise ValueError(f"CERT_FOR_CHECK={CERT_FOR_CHECK!r}")
+        cert = stage_out(cert.drop("ADD_INSRD_RELATION", "ACCRUED_GRATUITY", "ACCRUED_LIABILITY", "MEDICAL_SUB_DATE"),
+                         "step5_check_cert")
+        cext = rd("cext")
+        need_cols(cext, CEXT_COLS_CHECK, "azbj_certificate_policy_extn")
+        cext = (cext.select(*CEXT_COLS_CHECK)
+                    .join(F.broadcast(keys.withColumnRenamed("SYSTEM_MPH_NO", "MASTER_POLICY_NO")), "MASTER_POLICY_NO", "left_semi")
+                    .cache())
+        st.rows = cert.count()
+        st.note = f"certificate extension rows={cext.count()}"
+
+    acc_ext = rd("accext").select("MASTER_POLICY_NO", "EVENT_TYPE_CODE", "EFFECTIVE_DATE", "UPLOAD_DATE", "AMOUNT").cache()
+    with S(f"03 GPW from member uploads, account-extension effective date >= {fy}") as st:
+        per_type, adds = build_check03_gpw(keys, rd("detail"), cert, cext, acc_ext, fy)
+        per_type, adds = per_type.cache(), adds.cache()
+        chk = hold_chk(check_03_apply(chk, adds))
+        st.rows = chk.count()
+        e_rows = acc_ext.where(F.unix_timestamp("EFFECTIVE_DATE") >= F.lit(epoch(fy))).join(
+            F.broadcast(keys.withColumnRenamed("SYSTEM_MPH_NO", "MASTER_POLICY_NO")), "MASTER_POLICY_NO", "left_semi").count()
+        st.note = (f"account-extension rows in scope={e_rows}; schemes with uploads={adds.count()}; "
+                   f"by type: " + ", ".join(f"{r['UPLOAD_TYPE']}={r['t']}" for r in
+                                            per_type.groupBy("UPLOAD_TYPE").agg(F.sum("V_PREMIUM").alias("t")).collect()))
+    log_msg(spark, vm, "GTLN_CHECK_03", "COMPLETED", rid)
+
+    with S("04 GPW_TR from account extension TR rows") as st:
+        chk, note = check_04_tr(chk, acc_ext)
+        chk = hold_chk(chk)
+        st.rows, st.note = chk.count(), note
+    log_msg(spark, vm, "GTLN_CHECK_04", note[:200], rid)
+
+    with S(f"05 reserves for every row, valuation date {val}") as st:
+        chk = hold_chk(check_05_reserves(chk, cert, cext, val))
+        st.rows = chk.count()
+        st.note = f"total reserves={chk.agg(F.sum('RESERVES')).first()[0]}"
+    log_msg(spark, vm, "GTLN_CHECK_05", "COMPLETED", rid)
+
+    with S(f"06 change in SA from policy servicing, process date >= {fy}") as st:
+        win, per, note = build_check06_change(chk, rd("pss"), rd("psd"), fy)
+        if win is not None:
+            chk = hold_chk(set_by_scheme(chk, win, status="C"))
+        else:
+            print("   !!", note)
+        st.rows, st.note = chk.count(), note
+    log_msg(spark, vm, "GTLN_CHECK_06", "COMPLETED", rid)
+
+    with S("07 GPW_PREMIUM_FY") as st:
+        chk = hold_chk(check_07_final(chk))
+        st.rows = chk.count()
+    log_msg(spark, vm, "GTLN_CHECK_07", "COMPLETED", rid)
+
+    sysdate = UIN_SYSDATE or dt.datetime.combine(p["RUN_DATE"], dt.time(23, 59, 59))
+    with S(f"08 UIN (cover {UIN_COVER_CODE}, open end date = {sysdate})") as st:
+        uin = try_read(spark, BRONZE["uin"])
+        if uin is not None:
+            uin = read_src(spark, BRONZE["uin"], *DATE_STORAGE["uin"], label="uin")
+        chk, note = check_08_uin(chk, uin, sysdate)
+        chk = hold_chk(chk)
+        st.rows, st.note = chk.count(), note
+        if uin is None:
+            print("   !!", note)
+    log_msg(spark, vm, "GTLN_CHECK_08", "COMPLETED", rid)
+
+    with S("write mph_data_check") as st:
+        chk = write_out(chk, "mph_data_check", CHECK_COLS)
+        st.rows = chk.count()
+
+    print("\nOutput:", OUT_BASE + "mph_data_check/")
+    print("Not reproduced (exclude from parity): MOD1, STATUS, UPDATE_DATE")
+    nums = [c for c in CHECK_COLS if chk_type(c) == NUM and c not in ("MOD1",)]
+    print("mph_data_check totals:")
+    chk.agg(*[F.sum(c).alias(c) for c in nums]).show(1, False, vertical=True)
+    chk.groupBy("SCHEME_TYPE").agg(F.count(F.lit(1)).alias("rows"), F.sum("NO_OF_MEMBERS").alias("members"),
+                                   F.sum(F.col("UIN").isNull().cast("int")).alias("uin_null")).show()
+    return chk
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+"""
+Group valuation -- script 10 (GTLN extraction) + script 11 PMJJ section  ->  3 actuarial files
+=============================================================================
+Run after group_step5_gtln.py and group_step5_gtln_check.py.
+  GTLN_<MON>_<YYYY>.xlsx         MPH_DATA_CHECK rows NOT IN azbj_gtln_member_data   (50 columns, script 10 query 1)
+  GTLN_MEMBER_<MON>_<YYYY>.xlsx  MPH_DATA_CHECK rows IN azbj_gtln_member_data       (49 columns, script 10 query 2:
+                                 no AVERAGE_AGE, AVERAGE_OUTSTANDING_PERIOD -> AVG_OUTSTANDING_PERIOD)
+  PMJJ_<MON>_<YYYY>.xlsx         mph_data rows of PMJJ schemes (master contract)    (42 columns, script 11)
+One sheet each (Sheet1), Oracle's column names and order; AGENT_CODE is exported as CHANNEL. Written to OUT_BASE/files/.
+Rows sorted by SYSTEM_MPH_NO (Oracle's queries have no ORDER BY). Optional recon per file: put Oracle's file on S3
+and set its path in RECON.
+How to run (JupyterHub): paste the whole file into one cell, check RUN SETTINGS, run.
+"""
+import calendar
+import datetime as dt
+import getpass
+import time
+from decimal import Decimal
+
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql import types as T
+
+# ============================================================== RUN SETTINGS
+VALUATION_MONTH = "2026-06"          # YYYY-MM, must already be in step 0's run_params
+OUT_BASE = "s3a://sn-layer/silver/group_valuation/"   # same as the other steps
+FILE_FORMAT = "delta"
+WRITE_FILES = True
+RECON = {                            # Oracle's June files on S3; "" = skip that recon
+    "GTLN":        "",               # e.g. OUT_BASE + "recon/GTLN_JUN_2026.xlsx"
+    "GTLN_MEMBER": "",
+    "PMJJ":        "",
+}
+S3_ACCESS_KEY = ""                   # leave blank: prompted, or the notebook's session is reused
+S3_SECRET_KEY = ""
+S3_ENDPOINT = "10.3.6.81"
+
+BRONZE = {
+    "mpc":  "s3a://sn-layer/sn-layer/customer.azbj_master_policy_contract/",
+    "logs": "s3a://sn-layer/sn-layer/customer.azbj_grp_valuation_logs/",
+}
+DATE_STORAGE = {"mpc": ("U", "TERM_START_DATE")}
+# ============================================================================
+
+# ============================================================ shared infra (copied: the notebook cannot import)
+CONTROL = {
+    "run_params":  OUT_BASE + "control/run_params/",
+    "rates":       OUT_BASE + "control/rates/",
+    "logs":        OUT_BASE + "control/logs/",
+    "table_state": OUT_BASE + "control/table_state/",
+}
+
+NUM = T.DecimalType(38, 10)
+
+LOGS_SCHEMA = T.StructType([
+    T.StructField("VALUATION_MONTH", T.DateType()), T.StructField("LOG_ID", T.LongType()),
+    T.StructField("LOG_MESSAGE", T.StringType()), T.StructField("PROCESS_NAME", T.StringType()),
+    T.StructField("RUN_ID", T.StringType()),
+])
+
+def build_spark(app="Group_step0_control"):
+    """Reuses the notebook's session if one exists; sets the time zone either way."""
+    active = SparkSession.getActiveSession()
+    if active is not None:
+        active.conf.set("spark.sql.session.timeZone", "Asia/Kolkata")   # pitfalls A1
+        return active
+    b = SparkSession.builder.appName(app).config("spark.sql.session.timeZone", "Asia/Kolkata")
+    if FILE_FORMAT == "delta":
+        access = S3_ACCESS_KEY or getpass.getpass("S3 access key: ")
+        secret = S3_SECRET_KEY or getpass.getpass("S3 secret key: ")
+        b = (b.config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+              .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+              .config("spark.hadoop.fs.s3a.access.key", access)
+              .config("spark.hadoop.fs.s3a.secret.key", secret)
+              .config("spark.hadoop.fs.s3a.endpoint", S3_ENDPOINT)
+              .config("spark.hadoop.fs.s3a.path.style.access", "true")
+              .config("spark.hadoop.fs.s3a.connection.ssl.enabled", "false")
+              .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem"))
+    spark = b.getOrCreate()
+    spark.conf.set("spark.sql.session.timeZone", "Asia/Kolkata")   # pitfalls A1
+    return spark
+
+def read_tbl(spark, path):
+    """Source-read boundary: '' -> NULL on strings and nothing else. Never trim."""
+    df = spark.read.format(FILE_FORMAT).load(path)
+    for f in df.schema.fields:
+        if isinstance(f.dataType, T.StringType):
+            df = df.withColumn(f.name, F.when(F.col(f.name) == "", F.lit(None)).otherwise(F.col(f.name)))
+    return df
+
+def try_read(spark, path):
+    """None when the table is not there yet -- callers record NOT_AVAILABLE."""
+    try:
+        return read_tbl(spark, path)
+    except Exception:                                    # noqa: BLE001  path missing / not a table
+        return None
+
+def date_storage_of(df, col, sample=20000):
+    """'I', 'U' or None (not a pure-date column / empty / mixed), from the UTC time of day."""
+    tod = F.pmod(F.unix_timestamp(col), F.lit(86400))
+    rows = (df.where(F.col(col).isNotNull()).select(tod.alias("t")).limit(sample)
+              .groupBy("t").count().orderBy(F.desc("count")).collect())
+    if not rows:
+        return None
+    total = sum(r["count"] for r in rows)
+    top = rows[0]
+    if top["count"] < 0.99 * total:
+        return None
+    return {66600: "I", 0: "U"}.get(top["t"])
+
+def to_oracle_clock(df):
+    """Convention I -> U: every timestamp column becomes Oracle's own wall clock held as UTC."""
+    for f in df.schema.fields:
+        if isinstance(f.dataType, T.TimestampType):
+            df = df.withColumn(f.name, F.from_utc_timestamp(F.col(f.name), "Asia/Kolkata"))
+    return df
+
+def read_src(spark, path, conv, check_col, label=None):
+    """Read a bronze table with Oracle dates on Oracle's clock. Verifies the declared storage."""
+    df = read_tbl(spark, path)
+    seen = date_storage_of(df, check_col) if check_col else None
+    if conv == "AUTO":
+        if seen is None:
+            raise RuntimeError(f"{label or path}: cannot tell how dates are stored from {check_col}. "
+                               "Declare 'U' or 'I' in DATE_STORAGE.")
+        conv = seen
+    elif seen is not None and seen != conv:
+        raise RuntimeError(f"{label or path}: DATE_STORAGE says {conv!r} but {check_col} looks like {seen!r}. "
+                           "The bronze load changed -- review before running.")
+    return to_oracle_clock(df) if conv == "I" else df
+
+def log_msg(spark, vm, process, message, run_id=None):
+    """pkg3.valuation_logs. LOG_ID = next number within the valuation month."""
+    old = try_read(spark, CONTROL["logs"])
+    nxt = 1
+    if old is not None:
+        m = old.where(F.col("VALUATION_MONTH") == F.lit(vm)).agg(F.max("LOG_ID")).first()[0]
+        nxt = (m or 0) + 1
+    (spark.createDataFrame([(vm, nxt, str(message)[:4000], process, run_id)], LOGS_SCHEMA)
+          .withColumn("CREATION_DATE", F.current_timestamp())
+          .write.format(FILE_FORMAT).mode("append").save(CONTROL["logs"]))
+    print(f"[log {nxt}] {process}: {message}")
+
+def parse_month(txt):
+    return dt.datetime.strptime(txt, "%Y-%m").date()
+
+def load_run_params(spark, valuation_month):
+    """For later steps. valuation_month: date (first of month) or 'YYYY-MM'. Returns a dict of dates."""
+    vm = parse_month(valuation_month) if isinstance(valuation_month, str) else valuation_month
+    df = try_read(spark, CONTROL["run_params"])
+    rows = df.where(F.col("VALUATION_MONTH") == F.lit(vm)).collect() if df is not None else []
+    if len(rows) != 1:
+        raise RuntimeError(f"run_params has {len(rows)} rows for {vm}. Run group_step0_control.py first.")
+    return rows[0].asDict()
+
+def load_table_state(spark, valuation_month):
+    """For later steps: {(TABLE_NAME, ORACLE_STEP): BRONZE_STATE}."""
+    vm = parse_month(valuation_month) if isinstance(valuation_month, str) else valuation_month
+    df = try_read(spark, CONTROL["table_state"])
+    rows = df.where(F.col("VALUATION_MONTH") == F.lit(vm)).collect() if df is not None else []
+    return {(r["TABLE_NAME"], r["ORACLE_STEP"]): r["BRONZE_STATE"] for r in rows}
+
+def epoch(d):
+    if isinstance(d, dt.datetime):
+        return calendar.timegm(d.timetuple())
+    return calendar.timegm((d.year, d.month, d.day, 0, 0, 0))
+
+class Stage:
+    """with Stage(spark, vm, "STEP1", "build moratorium_data1") as st: ...; st.rows = n"""
+
+    def __init__(self, spark, vm, process, what, run_id=None):
+        self.spark, self.vm, self.process, self.what, self.run_id = spark, vm, process, what, run_id
+        self.rows = None
+        self.note = ""
+
+    def __enter__(self):
+        self.t0 = time.time()
+        print(f"[{time.strftime('%H:%M:%S')}] {self.process} | START {self.what}", flush=True)
+        return self
+
+    def __exit__(self, et, ev, tb):
+        secs = time.time() - self.t0
+        status = "FAILED " + type(ev).__name__ + ": " + str(ev)[:300] if et else "END"
+        msg = f"{status} {self.what} elapsed={secs:,.1f}s" + \
+              (f" rows={self.rows:,}" if self.rows is not None else "") + (f" {self.note}" if self.note else "")
+        print(f"[{time.strftime('%H:%M:%S')}] {self.process} | {msg}", flush=True)
+        try:
+            log_msg(self.spark, self.vm, self.process, msg, self.run_id)
+        except Exception as e:                       # noqa: BLE001  logging must never mask the real error
+            print("  (could not write log row:", e, ")")
+        return False
+
+def wall_date(c):
+    """Calendar date of an Oracle DATE held as wall clock at UTC. Pure arithmetic."""
+    return F.date_add(F.to_date(F.lit("1970-01-01")),
+                      F.floor(F.unix_timestamp(c) / F.lit(86400)).cast("int"))
+
+
+# ============================================================ script 10 + script 11 (PMJJ) -> GTLN files
+PROCESS = "STEP10_GTLN_FILES"
+# script 10, first query (sheet1): SELECT ... FROM MPH_DATA_CHECK WHERE system_mph_no NOT IN (member data)
+GTLN_FILE = [("SYSTEM_MPH_NO", "SYSTEM_MPH_NO"), ("CHANNEL", "AGENT_CODE"), ("CITY", "CITY"), ("SCHEME_TYPE", "SCHEME_TYPE"),
+             ("POLICY_BOND_TYPE", "POLICY_BOND_TYPE"), ("POLICY_HOLDER", "POLICY_HOLDER"),
+             ("BASIC_SUM_INSURED", "BASIC_SUM_INSURED"), ("ACCIDENTAL_TPD_PPD", "ACCIDENTAL_TPD_PPD"),
+             ("TI_SUM_ASSURED", "TI_SUM_ASSURED"), ("CI_SUM_ASSURED", "CI_SUM_ASSURED"), ("TI_RIDER_SA", "TI_RIDER_SA"),
+             ("CI_RIDER_SA", "CI_RIDER_SA"), ("NO_OF_MEMBERS", "NO_OF_MEMBERS"), ("MPH_DOC", "MPH_DOC"),
+             ("TERM_START_DATE", "TERM_START_DATE"), ("PREMIUM_BASE_RIDER", "PREMIUM_BASE_RIDER"),
+             ("PREMIUM_ADB", "PREMIUM_ADB"), ("PREMIUM_TPD_PPD", "PREMIUM_TPD_PPD"), ("CI_PREMIUM", "CI_PREMIUM"),
+             ("TI_PREMIUM", "TI_PREMIUM"), ("TI_RIDER_PREM", "TI_RIDER_PREM"), ("CI_RIDER_PREM", "CI_RIDER_PREM"),
+             ("AVERAGE_AGE", "AVERAGE_AGE"), ("BOOKING_FREQUENCY", "BOOKING_FREQUENCY"), ("RESERVES", "RESERVES"),
+             ("CI_RESERVE", "CI_RESERVE"), ("TI_RIDER_RESERVE", "TI_RIDER_RESERVE"), ("CI_RIDER_RESERVE", "CI_RIDER_RESERVE"),
+             ("TPD_RESERVE", "TPD_RESERVE"), ("TOTAL_OUTSTANDING_PERIOD", "TOTAL_OUTSTANDING_PERIOD"),
+             ("AVERAGE_OUTSTANDING_PERIOD", "AVERAGE_OUTSTANDING_PERIOD"), ("GPW_PREMIUM_FY", "GPW_PREMIUM_FY"),
+             ("RELIANCE_MASTER_POLICY_NO", "RELIANCE_MASTER_POLICY_NO"), ("REVERSAL_AMOUNT", "REVERSAL_AMOUNT"),
+             ("NO_OF_DEATHS", "NO_OF_DEATHS"), ("CLAIM_SUMASSURED", "CLAIM_SUMASSURED"), ("VERTICAL_ID", "VERTICAL_ID"),
+             ("CHANNEL_CODE", "CHANNEL_CODE"), ("GPW_MA", "GPW_MA"), ("GPW_NB", "GPW_NB"), ("GPW_RB", "GPW_RB"),
+             ("GPW_ARNB", "GPW_ARNB"), ("GPW_ARRB", "GPW_ARRB"), ("GPW_CHANGE_SA_FIRSTYEAR", "GPW_CHANGE_SA_FIRSTYEAR"),
+             ("GPW_CHANGE_SA_RENEWALYEAR", "GPW_CHANGE_SA_RENEWALYEAR"), ("GPW_CHANGE_DOB_FIRSTYEAR", "GPW_CHANGE_DOB_FIRSTYEAR"),
+             ("GPW_CHANGE_DOB_RENEWALYEAR", "GPW_CHANGE_DOB_RENEWALYEAR"), ("GPW_MD", "GPW_MD"), ("GPW_TR", "GPW_TR"),
+             ("UIN", "UIN")]
+# script 10, second query: same list without AVERAGE_AGE, AVERAGE_OUTSTANDING_PERIOD renamed AVG_OUTSTANDING_PERIOD
+GTLN_MEMBER_FILE = [("AVG_OUTSTANDING_PERIOD", s) if o == "AVERAGE_OUTSTANDING_PERIOD" else (o, s)
+                    for o, s in GTLN_FILE if o != "AVERAGE_AGE"]
+# script 11, PMJJ (sheet1): FROM mph_data WHERE system_mph_no IN (master contract scheme_type = 'PMJJ');
+# its own order (TPD_RESERVE before TOTAL_OUTSTANDING_PERIOD, no TI/CI rider columns)
+PMJJ_ORDER = ["SYSTEM_MPH_NO", "CHANNEL", "CITY", "SCHEME_TYPE", "POLICY_BOND_TYPE", "POLICY_HOLDER", "BASIC_SUM_INSURED",
+              "ACCIDENTAL_TPD_PPD", "TI_SUM_ASSURED", "CI_SUM_ASSURED", "NO_OF_MEMBERS", "MPH_DOC", "TERM_START_DATE",
+              "PREMIUM_BASE_RIDER", "PREMIUM_ADB", "PREMIUM_TPD_PPD", "CI_PREMIUM", "TI_PREMIUM", "AVERAGE_AGE",
+              "BOOKING_FREQUENCY", "RESERVES", "CI_RESERVE", "TPD_RESERVE", "TOTAL_OUTSTANDING_PERIOD",
+              "AVERAGE_OUTSTANDING_PERIOD", "GPW_PREMIUM_FY", "RELIANCE_MASTER_POLICY_NO", "REVERSAL_AMOUNT",
+              "NO_OF_DEATHS", "CLAIM_SUMASSURED", "VERTICAL_ID", "CHANNEL_CODE", "GPW_MA", "GPW_NB", "GPW_RB",
+              "GPW_ARNB", "GPW_ARRB", "GPW_CHANGE_SA_FIRSTYEAR", "GPW_CHANGE_SA_RENEWALYEAR",
+              "GPW_CHANGE_DOB_FIRSTYEAR", "GPW_CHANGE_DOB_RENEWALYEAR", "GPW_MD"]
+PMJJ_FILE = [(c, dict(GTLN_FILE)[c]) for c in PMJJ_ORDER]
+DATE_COLS = {"MPH_DOC", "TERM_START_DATE"}
+TEXT_COLS = {"CHANNEL", "CITY", "SCHEME_TYPE", "POLICY_BOND_TYPE", "POLICY_HOLDER", "RELIANCE_MASTER_POLICY_NO",
+             "BOOKING_FREQUENCY", "VERTICAL_ID", "CHANNEL_CODE", "UIN"}
+
+
+def file_frame(df, layout):
+    """SELECT <source> <output name>, ... -- dates as Oracle calendar dates (TZ-free) for the Excel writer."""
+    return df.select(*[(wall_date(s) if o in DATE_COLS else F.col(s)).alias(o) for o, s in layout])
+
+
+def gtln_split(chk, member):
+    """Script 10: NOT IN / IN (SELECT system_mph_no FROM azbj_gtln_member_data).
+    NOT IN with a NULL in the sub-query returns no row in Oracle -- reproduced (with a warning)."""
+    keys = member.select("SYSTEM_MPH_NO").distinct()
+    has_null = keys.where(F.col("SYSTEM_MPH_NO").isNull()).limit(1).count() > 0
+    k = keys.where(F.col("SYSTEM_MPH_NO").isNotNull())
+    gtln = chk.limit(0) if has_null else chk.where(F.col("SYSTEM_MPH_NO").isNotNull()).join(F.broadcast(k), "SYSTEM_MPH_NO", "left_anti")
+    mem = chk.join(F.broadcast(k), "SYSTEM_MPH_NO", "left_semi")
+    return gtln, mem, has_null
+
+
+def pmjj_rows(mph, mpc):
+    """Script 11 PMJJ: mph_data WHERE system_mph_no IN (SELECT master_policy_no FROM master contract WHERE PMJJ)."""
+    k = mpc.where(F.col("SCHEME_TYPE") == "PMJJ").select(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO")).distinct()
+    return mph.join(F.broadcast(k), "SYSTEM_MPH_NO", "left_semi")
+
+
+def write_file_xlsx(spark, df, cols, path):
+    """One sheet (Sheet1), header = Oracle's column names. Dates as Excel dates, numbers as numbers,
+    policy numbers as numbers (as in the delivered Nasir file), NULL as an empty cell. Collected to the driver."""
+    import io
+    import openpyxl
+    from openpyxl.cell import WriteOnlyCell
+    rows = df.select(*cols).collect()
+    wb = openpyxl.Workbook(write_only=True)
+    ws = wb.create_sheet("Sheet1")
+    ws.append(cols)
+
+    def cellv(c, v):
+        if v is None:
+            return None
+        if c in DATE_COLS:
+            x = WriteOnlyCell(ws, dt.datetime(v.year, v.month, v.day))
+            x.number_format = "mm-dd-yy"
+            return x
+        if c == "SYSTEM_MPH_NO":
+            return int(v) if str(v).isdigit() and str(int(v)) == str(v) else v
+        if c in TEXT_COLS:
+            return v
+        if isinstance(v, Decimal):
+            return int(v) if v == v.to_integral_value() else float(v)
+        return v
+    for r in rows:
+        ws.append([cellv(c, r[c]) for c in cols])
+    buf = io.BytesIO()
+    wb.save(buf)
+    data = buf.getvalue()
+    jpath = spark._jvm.org.apache.hadoop.fs.Path(path)
+    out = jpath.getFileSystem(spark._jsc.hadoopConfiguration()).create(jpath, True)
+    out.write(bytearray(data))
+    out.close()
+    return len(rows), len(data)
+
+
+# ---------------------------------------------------------------- recon (when Oracle's file is on S3)
+def _norm(c, v):
+    if v is None or v == "":
+        return None
+    if c in DATE_COLS:
+        return v.strftime("%Y-%m-%d") if hasattr(v, "strftime") else str(v)[:10]
+    if c == "SYSTEM_MPH_NO":
+        return str(v).split(".")[0].lstrip("0") or "0"
+    if c in TEXT_COLS:
+        return str(v)
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def _same(a, b):
+    if isinstance(a, float) and isinstance(b, float):
+        return abs(a - b) <= 1e-6 * max(1.0, abs(a), abs(b))
+    return a == b
+
+
+def recon_file(spark, ours_df, cols, xlsx_path, label):
+    """Row match on SYSTEM_MPH_NO, then column by column. Numbers equal within 1e-6 relative (Excel holds doubles;
+    Oracle's unrounded reserves have ~38 digits, ours 10 dp)."""
+    import io
+    import openpyxl
+    raw = spark.read.format("binaryFile").load(xlsx_path).select("content").first()
+    wb = openpyxl.load_workbook(io.BytesIO(bytes(raw["content"])), read_only=True, data_only=True)
+    it = wb.worksheets[0].iter_rows(values_only=True)
+    head = [str(h).upper().strip() for h in next(it)]
+    if head != cols:
+        print(f"   !! {label}: header differs from script layout:\n      Oracle={head}\n      ours  ={cols}")
+    common = [c for c in cols if c in head]
+    oi = {c: head.index(c) for c in common}
+    theirs = {}
+    for r in it:
+        if not any(x is not None for x in r):
+            continue
+        theirs.setdefault(_norm("SYSTEM_MPH_NO", r[oi["SYSTEM_MPH_NO"]]), []).append({c: _norm(c, r[oi[c]]) for c in common})
+    mine = {}
+    for r in ours_df.select(*common).collect():
+        mine.setdefault(_norm("SYSTEM_MPH_NO", r["SYSTEM_MPH_NO"]), []).append({c: _norm(c, r[c]) for c in common})
+    only_o, only_m = sorted(set(theirs) - set(mine)), sorted(set(mine) - set(theirs))
+    dupe = [k for k in set(theirs) | set(mine) if len(theirs.get(k, [])) > 1 or len(mine.get(k, [])) > 1]
+    diffs = {c: [] for c in common}
+    for k in set(theirs) & set(mine):
+        if k in dupe:
+            continue
+        a, b = theirs[k][0], mine[k][0]
+        for c in common:
+            if not _same(a[c], b[c]):
+                diffs[c].append((k, a[c], b[c]))
+    print(f"   {label} recon: Oracle schemes={len(theirs)} ours={len(mine)} only Oracle={len(only_o)} "
+          f"only ours={len(only_m)} schemes on 2+ rows (not compared)={len(dupe)}")
+    for lbl, ks in (("only Oracle", only_o), ("only ours", only_m)):
+        if ks:
+            print(f"     {lbl}: {ks[:10]}")
+    bad = {c: d for c, d in diffs.items() if d}
+    for c, d in bad.items():
+        print(f"     {c}: {len(d)} schemes differ, e.g. (scheme, Oracle, ours) {d[:3]}")
+    if not bad and not only_o and not only_m:
+        print("     every column matches")
+    return len(only_o) + len(only_m) + sum(len(d) for d in bad.values())
+
+
+# ================================================================== main
+def main():
+    spark = build_spark("Group_step10_gtln_files")
+    p = load_run_params(spark, VALUATION_MONTH)
+    vm, rid = p["VALUATION_MONTH"], p["RUN_ID"]
+    S = lambda what: Stage(spark, vm, PROCESS, what, rid)              # noqa: E731
+    tag = f"{vm.strftime('%b').upper()}_{vm.year}"
+    rd_out = lambda n: spark.read.format(FILE_FORMAT).load(OUT_BASE + n + "/")   # noqa: E731
+    chk = rd_out("mph_data_check").cache()
+    mph = rd_out("mph_data").cache()
+    member = rd_out("azbj_gtln_member_data")
+    mpc = read_src(spark, BRONZE["mpc"], *DATE_STORAGE["mpc"], label="mpc").select("MASTER_POLICY_NO", "SCHEME_TYPE")
+
+    gtln, mem, has_null = gtln_split(chk, member)
+    jobs = [("GTLN", f"GTLN_{tag}.xlsx", file_frame(gtln, GTLN_FILE), [o for o, _ in GTLN_FILE]),
+            ("GTLN_MEMBER", f"GTLN_MEMBER_{tag}.xlsx", file_frame(mem, GTLN_MEMBER_FILE), [o for o, _ in GTLN_MEMBER_FILE]),
+            ("PMJJ", f"PMJJ_{tag}.xlsx", file_frame(pmjj_rows(mph, mpc), PMJJ_FILE), [o for o, _ in PMJJ_FILE])]
+    if has_null:
+        print("   !! azbj_gtln_member_data has a NULL SYSTEM_MPH_NO: Oracle's NOT IN returns no row -> GTLN file empty")
+
+    results = {}
+    for label, name, df, cols in jobs:
+        df = df.orderBy(F.col("SYSTEM_MPH_NO").asc_nulls_last()).cache()
+        with S(f"{label}: {name}") as st:
+            n = df.count()
+            checks = []
+            for c in ("UIN", "NO_OF_DEATHS", "GPW_PREMIUM_FY", "GPW_CHANGE_SA_FIRSTYEAR"):
+                if c in cols:
+                    k = df.where(F.col(c).isNull()).count()
+                    if k:
+                        checks.append(f"{c} NULL on {k}")
+            st.rows = n
+            if WRITE_FILES:
+                rows, size = write_file_xlsx(spark, df, cols, OUT_BASE + "files/" + name)
+                st.note = f"{OUT_BASE}files/{name} ({size:,} bytes, {len(cols)} columns)"
+            else:
+                st.note = "WRITE_FILES=False: not written"
+            if checks:
+                st.note += "; " + "; ".join(checks)
+        log_msg(spark, vm, f"FILE_{label}", f"rows={n}", rid)
+        src = RECON.get(label)
+        if src:
+            with S(f"recon {label} against {src}") as st:
+                d = recon_file(spark, df, cols, src, label)
+                st.note = "MATCH" if d == 0 else f"{d} differences"
+                results[label] = d
+    print("\nNotes on NULL columns:")
+    print("  GPW_PREMIUM_FY / change columns NULL on PMJJ -> az_vt_postings not loaded (data3 pending for those schemes);")
+    print("  GTLN files recompute GPW in script 03, so they do not need it.")
+    print("  UIN / NO_OF_DEATHS NULL -> rerun step 5 cells after azbj_product_uin / azbj_gtl_clm_info are loaded.")
+    return results
+
+
+if __name__ == "__main__":
+    main()
