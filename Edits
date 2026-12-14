@@ -1,3 +1,21 @@
+from pyspark.sql import functions as F
+df = read_tbl(spark, BRONZE["pss"])
+for c in ["PROCESS_DATE", "CREATE_DATE"]:
+    h = F.floor(F.pmod(F.unix_timestamp(c), F.lit(86400)) / 3600).alias("utc_hour")
+    print(f"\n== {c}: rows per UTC hour")
+    df.where(F.col(c).isNotNull()).groupBy(h).count().orderBy("utc_hour").show(24, False)
+
+DATE_STORAGE = {                     # (storage, column used to verify it)
+    "cert":   ("I", "RISK_COVERAGE_END_DATE"),
+    "cext":   ("NONE", None),
+    "detail": ("I", "UPLOAD_DATE"),
+    "accext": ("AUTO", "EFFECTIVE_DATE"),
+    "pss":    ("U", None),                     # <-- "U" or "I" from the hour check; no pure-date column to verify
+    "psd":    ("AUTO", "PROCESS_OPUS_DATE"),   # <-- probe: all 00:00 UTC -> detects U every run
+    "uin":    ("AUTO", "START_DATE"),
+}
+
+
 from pyspark.sql import functions as F, types as T
 for key in ["pss", "psd"]:
     df = read_tbl(spark, BRONZE[key])
