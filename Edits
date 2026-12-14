@@ -11,3 +11,75 @@ for key in ["pss", "psd"]:
                     F.sum((utc == "18:30:00").cast("int")).alias("utc_1830"))
                .first())
         print(f"  {c:28s} rows={r['n']:>10}  00:00 UTC={r['utc_0000']:>10}  18:30 UTC={r['utc_1830']:>10}")
+
+
+
+
+#Run below clell first
+import os; print(os.path.isdir("/balicfs/EY Project Repository/Valuation Output"))
+
+
+#  Copy the UL .TXT from S3 to the shared drive
+#  Run in a notebook / machine where the shared drive path is visible.
+#  Streams in 64 MB ranges with 8 parallel downloads -- no single long
+#  connection, so the Broken-pipe problem we hit on upload does not apply.
+
+import os, shutil, getpass
+import boto3
+from boto3.s3.transfer import TransferConfig
+from botocore.config import Config
+
+S3_FILE   = "s3a://gold/Valuation/June_Run/Gold/June26/filegen/UL/VAL_UL_JUN2026.TXT"
+DEST_DIR  = "/balicfs/EY Project Repository/Valuation Output"
+DEST_NAME = "VAL_UL_JUN2026.TXT"
+
+# ---- 0. can this machine see the shared drive, and is there room? ----------
+if not os.path.isdir(DEST_DIR):
+    raise FileNotFoundError(
+        f"'{DEST_DIR}' is not visible from this machine. Run this cell where the "
+        "shared drive is mounted (see options below the cell).")
+
+bucket, _, key = S3_FILE.replace("s3a://", "").replace("s3://", "").partition("/")
+
+# ---- 1. S3 client: reuse the Spark session's keys if there is a session -----
+try:
+    h = spark._jsc.hadoopConfiguration()
+    endpoint, ak, sk = (h.get("fs.s3a.endpoint"), h.get("fs.s3a.access.key"),
+                        h.get("fs.s3a.secret.key"))
+    ssl = (h.get("fs.s3a.connection.ssl.enabled") or "true") == "true"
+except NameError:                       # no Spark here: ask, never hardcode
+    endpoint = input("S3 endpoint (e.g. 10.3.6.81): ").strip()
+    ak = getpass.getpass("S3 access key / user: ")
+    sk = getpass.getpass("S3 secret key / password: ")
+    ssl = False
+if not endpoint.startswith("http"):
+    endpoint = ("https://" if ssl else "http://") + endpoint
+s3 = boto3.client("s3", endpoint_url=endpoint, aws_access_key_id=ak,
+                  aws_secret_access_key=sk, region_name="us-east-1",
+                  config=Config(s3={"addressing_style": "path"},
+                                retries={"max_attempts": 10, "mode": "standard"}))
+
+size = s3.head_object(Bucket=bucket, Key=key)["ContentLength"]
+free = shutil.disk_usage(DEST_DIR).free
+print(f"S3 file   : {size / 1024**3:.2f} GB")
+print(f"free space: {free / 1024**3:.2f} GB on the shared drive")
+if free < size * 1.05:
+    raise OSError("not enough free space on the shared drive")
+
+# ---- 2. download to a .part name, then rename (no half file is ever visible) --
+final = os.path.join(DEST_DIR, DEST_NAME)
+tmp = final + ".part"
+done = {"b": 0, "next": 0}
+def progress(n):
+    done["b"] += n
+    if done["b"] >= done["next"]:
+        print(f"  {done['b'] / 1024**3:6.2f} / {size / 1024**3:.2f} GB")
+        done["next"] += 512 * 1024**2
+s3.download_file(bucket, key, tmp, Callback=progress,
+                 Config=TransferConfig(multipart_chunksize=64 * 1024**2,
+                                       max_concurrency=8))
+got = os.path.getsize(tmp)
+if got != size:
+    raise IOError(f"size mismatch: S3 {size:,} vs copied {got:,} -- {tmp} kept")
+os.replace(tmp, final)
+print(f"\nDONE  {final}\n      {got:,} bytes (matches S3)")
