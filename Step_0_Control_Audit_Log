@@ -1,17 +1,14 @@
 """
-Group valuation -- scripts 8 (MD entries), 8_1 (TR) and 9 (Nasir file)  ->  Group_Data_OPUS_Date_<MON>_<YYYY>.xlsx
+Group valuation -- script 10 (GTLN extraction) + script 11 PMJJ section  ->  3 actuarial files
 =============================================================================
-Run after step 0 and step 1 (reads step 1's group_summary_temp_upld and group_summary_deletion).
-  script 8   group_summary_deletion_04: MD uploads of the last 90 days (GSSK/GTLN/GCPL/GSJS schemes) with an OPUS
-             date in the month: current premium - _MD backups per member, grouped like the step 1 summaries.
-             Reads the certificate AFTER the moratorium update (June bronze is post-update: read as is).
-  script 8_1 TR rows: only if a TR account-extension row is effective on/after the month start.
-  script 9   file = temp_upld UNION ALL deletion UNION ALL deletion_04 WHERE scheme type IN (GTLN, GCPL, GSJS)
-             [the WHERE binds to the last member only] + the TR rows. One sheet, Sheet1.
-Dates from run_params: NASIR_FROM_DATE / NASIR_TO_DATE (scripts typed '01-FEB-2026' / '28-FEB-2026').
-Excel layout follows Oracle's delivered June file: MNTH_YR / MEMBER_DOJ as month dates (mmm-yy), OPUS_DATE as a
-date (mm-dd-yy), MASTER_POLICY_NO as a number. Row order inside a part is not Oracle's (UNION ALL has none).
-Recon: set RECON_XLSX to Oracle's file on S3; prints matched / only-Oracle / only-ours rows.
+Run after group_step5_gtln.py and group_step5_gtln_check.py.
+  GTLN_<MON>_<YYYY>.xlsx         MPH_DATA_CHECK rows NOT IN azbj_gtln_member_data   (50 columns, script 10 query 1)
+  GTLN_MEMBER_<MON>_<YYYY>.xlsx  MPH_DATA_CHECK rows IN azbj_gtln_member_data       (49 columns, script 10 query 2:
+                                 no AVERAGE_AGE, AVERAGE_OUTSTANDING_PERIOD -> AVG_OUTSTANDING_PERIOD)
+  PMJJ_<MON>_<YYYY>.xlsx         mph_data rows of PMJJ schemes (master contract)    (42 columns, script 11)
+One sheet each (Sheet1), Oracle's column names and order; AGENT_CODE is exported as CHANNEL. Written to OUT_BASE/files/.
+Rows sorted by SYSTEM_MPH_NO (Oracle's queries have no ORDER BY). Optional recon per file: put Oracle's file on S3
+and set its path in RECON.
 How to run (JupyterHub): paste the whole file into one cell, check RUN SETTINGS, run.
 """
 import calendar
@@ -26,33 +23,23 @@ from pyspark.sql import types as T
 
 # ============================================================== RUN SETTINGS
 VALUATION_MONTH = "2026-06"          # YYYY-MM, must already be in step 0's run_params
-OUT_BASE = "s3a://sn-layer/silver/group_valuation/"   # same as steps 0, 1, 5
+OUT_BASE = "s3a://sn-layer/silver/group_valuation/"   # same as the other steps
 FILE_FORMAT = "delta"
-STAGING = OUT_BASE + "staging/"
-WRITE_FILE = True                    # write Group_Data_OPUS_Date_<MON>_<YYYY>.xlsx to OUT_BASE/files/
-RECON_XLSX = OUT_BASE + "recon/Group_Data_OPUS_Date_JUN_2026.xlsx"   # Oracle's file on S3; "" to skip
-NASIR_SYSDATE = None                 # SYSDATE when script 8 ran (90-day window); None = run date 23:59:59
+WRITE_FILES = True
+RECON = {                            # Oracle's June files on S3; "" = skip that recon
+    "GTLN":        "",               # e.g. OUT_BASE + "recon/GTLN_JUN_2026.xlsx"
+    "GTLN_MEMBER": "",
+    "PMJJ":        "",
+}
 S3_ACCESS_KEY = ""                   # leave blank: prompted, or the notebook's session is reused
 S3_SECRET_KEY = ""
 S3_ENDPOINT = "10.3.6.81"
 
 BRONZE = {
-    "cert":    "s3a://sn-layer/customer.azbj_certificate_policy/",
-    "cext":    "s3a://sn-layer/customer.azbj_certificate_policy_extn/",
-    "mpc":     "s3a://sn-layer/sn-layer/customer.azbj_master_policy_contract/",
-    "detail":  "s3a://sn-layer/azbj_grp_upload_detail/",
-    "summary": "s3a://sn-layer/sn-layer/customer.azbj_grp_upload_summary/",
-    "accext":  "s3a://sn-layer/sn-layer/customer.azbj_grp_acc_ext/",
-    "logs":    "s3a://sn-layer/sn-layer/customer.azbj_grp_valuation_logs/",
+    "mpc":  "s3a://sn-layer/sn-layer/customer.azbj_master_policy_contract/",
+    "logs": "s3a://sn-layer/sn-layer/customer.azbj_grp_valuation_logs/",
 }
-DATE_STORAGE = {                     # (storage, column used to verify it) -- see claude/group_date_storage.md
-    "cert":    ("I", "RISK_COVERAGE_END_DATE"),
-    "cext":    ("NONE", None),
-    "mpc":     ("U", "TERM_START_DATE"),
-    "detail":  ("I", "UPLOAD_DATE"),
-    "summary": ("U", "UPLOAD_DATE"),
-    "accext":  ("AUTO", "EFFECTIVE_DATE"),
-}
+DATE_STORAGE = {"mpc": ("U", "TERM_START_DATE")}
 # ============================================================================
 
 # ============================================================ shared infra (copied: the notebook cannot import)
@@ -203,170 +190,103 @@ class Stage:
             print("  (could not write log row:", e, ")")
         return False
 
-def write_out(df, name, schema_cols=None):
-    """Final output: one write, columns in the given order."""
-    if schema_cols:
-        df = df.select(*schema_cols)
-    (df.write.format(FILE_FORMAT).mode("overwrite").option("overwriteSchema", "true")
-       .save(OUT_BASE + name + "/"))
-    return df.sparkSession.read.format(FILE_FORMAT).load(OUT_BASE + name + "/")
-
 def wall_date(c):
     """Calendar date of an Oracle DATE held as wall clock at UTC. Pure arithmetic."""
     return F.date_add(F.to_date(F.lit("1970-01-01")),
                       F.floor(F.unix_timestamp(c) / F.lit(86400)).cast("int"))
 
-def mon_yyyy(c):
-    """TO_CHAR(c, 'MON-YYYY'): 'JUN-2026'. NULL stays NULL."""
-    return F.upper(F.date_format(wall_date(c), "MMM-yyyy"))
 
-def ts_between(c, d_from, d_to):
-    e = F.unix_timestamp(c)
-    return (e >= F.lit(epoch(d_from))) & (e <= F.lit(epoch(d_to)))
-
-ACCEPTED = ["PROCESSED", "ACC PASSED", "ACC NOT PASSED"]
-
-SUMMARY_COLS = ["SCHEME_TYPE", "MASTER_POLICY_NO", "POLICY_HOLDER", "MNTH_YR", "BENEFIT_TERM", "MEMBER_CNT",
-                "UPLOAD_TYPE", "PREM", "SUM_ASSURED", "MEMBER_DOJ", "MEMBER_SEX", "OPUS_DATE"]
-
-
-# ============================================================ scripts 8, 8_1, 9 -> Nasir file
-PROCESS = "STEP9_NASIR"
-DEL04_SCHEMES = ["GSSK", "GTLN", "GCPL", "GSJS"]        # script 8: summary sub-query (master contract scheme type)
-NASIR_DEL04_KEEP = ["GTLN", "GCPL", "GSJS"]              # script 9: WHERE on the LAST union member only
-# (current, _MD backup) as script 8 writes them: b. = certificate, c. = certificate extension
-MD_PAIRS8 = [("b_BASIC_LIFE_COVER_PREMIUM", "b_BASIC_LIFE_COVER_PREMIUM_MD"), ("b_ADB_PREMIUM", "b_ADB_PREMIUM_MD"),
-             ("b_TPD_PPD_COVER_PREMIUM", "b_TPD_PPD_COVER_PREMIUM_MD"), ("c_ILLNESS_RIDER_PREMIUM", "b_ILLNESS_RIDER_PREMIUM_MD"),
-             ("c_ACCEL_CRIT_ILLNESS_RIDER_PREM", "b_ACC_CRIT_ILL_RIDER_PREM_MD"), ("c_TI_RIDER_PREM", "b_TI_RIDER_PREMIUM_MD"),
-             ("c_CI_RIDER_PREM", "b_CI_RIDER_PREMIUM_MD")]
-CERT_COLS8 = ["MASTER_POLICY_NO", "MEMBER_CODE", "SCHEME_TYPE", "MEMBER_DOJ", "BASIC_SA_GRANTED",
-              "BASIC_LIFE_COVER_PREMIUM", "BASIC_LIFE_COVER_PREMIUM_MD", "ADB_PREMIUM", "ADB_PREMIUM_MD",
-              "TPD_PPD_COVER_PREMIUM", "TPD_PPD_COVER_PREMIUM_MD", "ILLNESS_RIDER_PREMIUM_MD", "ACC_CRIT_ILL_RIDER_PREM_MD",
-              "TI_RIDER_PREMIUM_MD", "CI_RIDER_PREMIUM_MD"]
-CEXT_COLS8 = ["MASTER_POLICY_NO", "MEMBER_CODE", "ILLNESS_RIDER_PREMIUM", "ACCEL_CRIT_ILLNESS_RIDER_PREM",
-              "TI_RIDER_PREM", "CI_RIDER_PREM"]
-DETAIL_COLS8 = ["MASTER_POLICY_NO", "MEMBER_CODE", "UPLOAD_DATE", "UPLOAD_TYPE", "RECORD_STATUS", "OPUS_DATE",
-                "BENEFIT_TERM", "MEMBER_SEX"]
-
-
-def need_cols(df, cols, what):
-    miss = [c for c in cols if c not in df.columns]
-    if miss:
-        raise RuntimeError(f"{what}: columns missing in bronze: {miss}")
-
-
-def md_upload_keys(summary, mpc, cutoff):
-    """Script 8 sub-query: (master_policy_no, upload_date, upload_type) FROM azbj_grp_upload_summary
-       WHERE master_policy_no IN (scheme_type IN GSSK/GTLN/GCPL/GSJS) AND upload_date > SYSDATE - 90 AND type 'MD'."""
-    sch = mpc.where(F.col("SCHEME_TYPE").isin(*DEL04_SCHEMES)).select("MASTER_POLICY_NO")
-    return (summary.where((F.col("UPLOAD_TYPE") == "MD")
-                          & (F.unix_timestamp("UPLOAD_DATE") > F.lit(epoch(cutoff) - 90 * 86400)))
-                   .join(F.broadcast(sch), "MASTER_POLICY_NO", "left_semi")
-                   .select("MASTER_POLICY_NO", "UPLOAD_DATE", "UPLOAD_TYPE").distinct())
+# ============================================================ script 10 + script 11 (PMJJ) -> GTLN files
+PROCESS = "STEP10_GTLN_FILES"
+# script 10, first query (sheet1): SELECT ... FROM MPH_DATA_CHECK WHERE system_mph_no NOT IN (member data)
+GTLN_FILE = [("SYSTEM_MPH_NO", "SYSTEM_MPH_NO"), ("CHANNEL", "AGENT_CODE"), ("CITY", "CITY"), ("SCHEME_TYPE", "SCHEME_TYPE"),
+             ("POLICY_BOND_TYPE", "POLICY_BOND_TYPE"), ("POLICY_HOLDER", "POLICY_HOLDER"),
+             ("BASIC_SUM_INSURED", "BASIC_SUM_INSURED"), ("ACCIDENTAL_TPD_PPD", "ACCIDENTAL_TPD_PPD"),
+             ("TI_SUM_ASSURED", "TI_SUM_ASSURED"), ("CI_SUM_ASSURED", "CI_SUM_ASSURED"), ("TI_RIDER_SA", "TI_RIDER_SA"),
+             ("CI_RIDER_SA", "CI_RIDER_SA"), ("NO_OF_MEMBERS", "NO_OF_MEMBERS"), ("MPH_DOC", "MPH_DOC"),
+             ("TERM_START_DATE", "TERM_START_DATE"), ("PREMIUM_BASE_RIDER", "PREMIUM_BASE_RIDER"),
+             ("PREMIUM_ADB", "PREMIUM_ADB"), ("PREMIUM_TPD_PPD", "PREMIUM_TPD_PPD"), ("CI_PREMIUM", "CI_PREMIUM"),
+             ("TI_PREMIUM", "TI_PREMIUM"), ("TI_RIDER_PREM", "TI_RIDER_PREM"), ("CI_RIDER_PREM", "CI_RIDER_PREM"),
+             ("AVERAGE_AGE", "AVERAGE_AGE"), ("BOOKING_FREQUENCY", "BOOKING_FREQUENCY"), ("RESERVES", "RESERVES"),
+             ("CI_RESERVE", "CI_RESERVE"), ("TI_RIDER_RESERVE", "TI_RIDER_RESERVE"), ("CI_RIDER_RESERVE", "CI_RIDER_RESERVE"),
+             ("TPD_RESERVE", "TPD_RESERVE"), ("TOTAL_OUTSTANDING_PERIOD", "TOTAL_OUTSTANDING_PERIOD"),
+             ("AVERAGE_OUTSTANDING_PERIOD", "AVERAGE_OUTSTANDING_PERIOD"), ("GPW_PREMIUM_FY", "GPW_PREMIUM_FY"),
+             ("RELIANCE_MASTER_POLICY_NO", "RELIANCE_MASTER_POLICY_NO"), ("REVERSAL_AMOUNT", "REVERSAL_AMOUNT"),
+             ("NO_OF_DEATHS", "NO_OF_DEATHS"), ("CLAIM_SUMASSURED", "CLAIM_SUMASSURED"), ("VERTICAL_ID", "VERTICAL_ID"),
+             ("CHANNEL_CODE", "CHANNEL_CODE"), ("GPW_MA", "GPW_MA"), ("GPW_NB", "GPW_NB"), ("GPW_RB", "GPW_RB"),
+             ("GPW_ARNB", "GPW_ARNB"), ("GPW_ARRB", "GPW_ARRB"), ("GPW_CHANGE_SA_FIRSTYEAR", "GPW_CHANGE_SA_FIRSTYEAR"),
+             ("GPW_CHANGE_SA_RENEWALYEAR", "GPW_CHANGE_SA_RENEWALYEAR"), ("GPW_CHANGE_DOB_FIRSTYEAR", "GPW_CHANGE_DOB_FIRSTYEAR"),
+             ("GPW_CHANGE_DOB_RENEWALYEAR", "GPW_CHANGE_DOB_RENEWALYEAR"), ("GPW_MD", "GPW_MD"), ("GPW_TR", "GPW_TR"),
+             ("UIN", "UIN")]
+# script 10, second query: same list without AVERAGE_AGE, AVERAGE_OUTSTANDING_PERIOD renamed AVG_OUTSTANDING_PERIOD
+GTLN_MEMBER_FILE = [("AVG_OUTSTANDING_PERIOD", s) if o == "AVERAGE_OUTSTANDING_PERIOD" else (o, s)
+                    for o, s in GTLN_FILE if o != "AVERAGE_AGE"]
+# script 11, PMJJ (sheet1): FROM mph_data WHERE system_mph_no IN (master contract scheme_type = 'PMJJ');
+# its own order (TPD_RESERVE before TOTAL_OUTSTANDING_PERIOD, no TI/CI rider columns)
+PMJJ_ORDER = ["SYSTEM_MPH_NO", "CHANNEL", "CITY", "SCHEME_TYPE", "POLICY_BOND_TYPE", "POLICY_HOLDER", "BASIC_SUM_INSURED",
+              "ACCIDENTAL_TPD_PPD", "TI_SUM_ASSURED", "CI_SUM_ASSURED", "NO_OF_MEMBERS", "MPH_DOC", "TERM_START_DATE",
+              "PREMIUM_BASE_RIDER", "PREMIUM_ADB", "PREMIUM_TPD_PPD", "CI_PREMIUM", "TI_PREMIUM", "AVERAGE_AGE",
+              "BOOKING_FREQUENCY", "RESERVES", "CI_RESERVE", "TPD_RESERVE", "TOTAL_OUTSTANDING_PERIOD",
+              "AVERAGE_OUTSTANDING_PERIOD", "GPW_PREMIUM_FY", "RELIANCE_MASTER_POLICY_NO", "REVERSAL_AMOUNT",
+              "NO_OF_DEATHS", "CLAIM_SUMASSURED", "VERTICAL_ID", "CHANNEL_CODE", "GPW_MA", "GPW_NB", "GPW_RB",
+              "GPW_ARNB", "GPW_ARRB", "GPW_CHANGE_SA_FIRSTYEAR", "GPW_CHANGE_SA_RENEWALYEAR",
+              "GPW_CHANGE_DOB_FIRSTYEAR", "GPW_CHANGE_DOB_RENEWALYEAR", "GPW_MD"]
+PMJJ_FILE = [(c, dict(GTLN_FILE)[c]) for c in PMJJ_ORDER]
+DATE_COLS = {"MPH_DOC", "TERM_START_DATE"}
+TEXT_COLS = {"CHANNEL", "CITY", "SCHEME_TYPE", "POLICY_BOND_TYPE", "POLICY_HOLDER", "RELIANCE_MASTER_POLICY_NO",
+             "BOOKING_FREQUENCY", "VERTICAL_ID", "CHANNEL_CODE", "UIN"}
 
 
-def build_deletion_04(detail, keys, cert, cext, mpc, m_from, m_to):
-    """Script 8: CREATE TABLE group_summary_deletion_04 AS SELECT b.scheme_type, b.master_policy_no, d.policy_holder,
-         TO_CHAR(a.upload_date,'MON-YYYY'), a.benefit_term, COUNT(1), a.upload_type,
-         SUM(per member: ROUND(current,2) - ROUND(_MD backup,2) over 7 premiums), SUM(b.basic_sa_granted),
-         TO_CHAR(b.member_doj,'MON-YYYY'), member_sex, a.opus_date
-       FROM upload_detail a, certificate b, certificate_extn c, master_policy_contract d  (comma join: duplicates multiply)
-       WHERE a/b/c/d on scheme, a/b/c on member, (scheme, upload_date, type) IN <md_upload_keys>,
-             a.record_status IN accepted, a.opus_date BETWEEN month start AND month end (both 00:00)."""
-    a = (detail.where((F.col("UPLOAD_TYPE") == "MD") & F.col("RECORD_STATUS").isin(*ACCEPTED)
-                      & ts_between("OPUS_DATE", m_from, m_to))
-               .join(F.broadcast(keys), ["MASTER_POLICY_NO", "UPLOAD_DATE", "UPLOAD_TYPE"], "left_semi")
-               .select(*[c for c in DETAIL_COLS8 if c != "RECORD_STATUS"]))
-    b = cert.select(*[F.col(c) if c in ("MASTER_POLICY_NO", "MEMBER_CODE") else F.col(c).alias("b_" + c) for c in CERT_COLS8])
-    c = cext.select(*[F.col(x) if x in ("MASTER_POLICY_NO", "MEMBER_CODE") else F.col(x).alias("c_" + x) for x in CEXT_COLS8])
-    d = mpc.select("MASTER_POLICY_NO", F.col("POLICY_HOLDER").alias("d_POLICY_HOLDER"))
-    j = (a.join(b, ["MASTER_POLICY_NO", "MEMBER_CODE"]).join(c, ["MASTER_POLICY_NO", "MEMBER_CODE"])
-          .join(F.broadcast(d), "MASTER_POLICY_NO"))
-    z = F.lit(0).cast(NUM)
-    r2 = lambda x: F.coalesce(F.round(F.col(x).cast(NUM), 2), z)                  # noqa: E731
-    rp = sum((r2(x) - r2(y) for x, y in MD_PAIRS8), z)
-    return (j.withColumn("_rp", rp)
-             .groupBy(F.col("b_SCHEME_TYPE").alias("SCHEME_TYPE"), "MASTER_POLICY_NO",
-                      F.col("d_POLICY_HOLDER").alias("POLICY_HOLDER"), mon_yyyy("UPLOAD_DATE").alias("MNTH_YR"),
-                      "BENEFIT_TERM", "UPLOAD_TYPE", mon_yyyy("b_MEMBER_DOJ").alias("MEMBER_DOJ"), "MEMBER_SEX", "OPUS_DATE")
-             .agg(F.count(F.lit(1)).cast(NUM).alias("MEMBER_CNT"), F.sum("_rp").cast(NUM).alias("PREM"),
-                  F.sum(F.col("b_BASIC_SA_GRANTED").cast(NUM)).cast(NUM).alias("SUM_ASSURED"))
-             .select(*SUMMARY_COLS))
+def file_frame(df, layout):
+    """SELECT <source> <output name>, ... -- dates as Oracle calendar dates (TZ-free) for the Excel writer."""
+    return df.select(*[(wall_date(s) if o in DATE_COLS else F.col(s)).alias(o) for o, s in layout])
 
 
-def build_tr_rows(acc_ext, detail_tr, mpc, m_from):
-    """Script 8_1 + the second query of script 9 (run only if a TR row is effective on/after the month start):
-       TEMP_05092024_02 = upload detail, type TR, accepted, schemes with any acc_ext TR row:
-                          COUNT(1) member_cnt, SUM(basic_sa_granted) per (scheme, upload type)
-       rows = acc_ext A (TR, schemes with a TR effective >= month start) x master contract B x TEMP C
-              GROUP BY scheme type, scheme, holder, A.upload_date, event, member_cnt, sa, effective_date
-              -> MNTH_YR = TO_CHAR(upload_date), PREM = SUM(amount), OPUS_DATE = effective_date;
-              BENEFIT_TERM / MEMBER_DOJ / MEMBER_SEX = '' = NULL. A is NOT filtered by date itself."""
-    tr = acc_ext.where(F.col("EVENT_TYPE_CODE") == "TR")
-    recent = tr.where(F.unix_timestamp("EFFECTIVE_DATE") >= F.lit(epoch(m_from))).select("MASTER_POLICY_NO").distinct()
-    if recent.limit(1).count() == 0:
-        return None, None
-    temp = (detail_tr.where((F.col("UPLOAD_TYPE") == "TR") & F.col("RECORD_STATUS").isin(*ACCEPTED))
-                     .join(F.broadcast(tr.select("MASTER_POLICY_NO").distinct()), "MASTER_POLICY_NO", "left_semi")
-                     .groupBy("MASTER_POLICY_NO", "UPLOAD_TYPE")
-                     .agg(F.count(F.lit(1)).cast(NUM).alias("MEMBER_CNT"),
-                          F.sum(F.col("BASIC_SA_GRANTED").cast(NUM)).cast(NUM).alias("BASIC_SA_GRANTED")))
-    a = tr.join(F.broadcast(recent), "MASTER_POLICY_NO", "left_semi")
-    b = mpc.select("MASTER_POLICY_NO", "SCHEME_TYPE", "POLICY_HOLDER")
-    j = (a.join(F.broadcast(b), "MASTER_POLICY_NO")
-          .join(F.broadcast(temp), (a.MASTER_POLICY_NO == temp.MASTER_POLICY_NO) & (a.EVENT_TYPE_CODE == temp.UPLOAD_TYPE))
-          .drop(temp.MASTER_POLICY_NO))
-    rows = (j.groupBy("SCHEME_TYPE", "MASTER_POLICY_NO", "POLICY_HOLDER", "UPLOAD_DATE", "EVENT_TYPE_CODE", "MEMBER_CNT",
-                      "BASIC_SA_GRANTED", "EFFECTIVE_DATE")
-             .agg(F.sum(F.col("AMOUNT").cast(NUM)).cast(NUM).alias("PREM"))
-             .select("SCHEME_TYPE", "MASTER_POLICY_NO", "POLICY_HOLDER", mon_yyyy("UPLOAD_DATE").alias("MNTH_YR"),
-                     F.lit(None).cast(NUM).alias("BENEFIT_TERM"), "MEMBER_CNT", F.col("EVENT_TYPE_CODE").alias("UPLOAD_TYPE"),
-                     "PREM", F.col("BASIC_SA_GRANTED").alias("SUM_ASSURED"), F.lit(None).cast("string").alias("MEMBER_DOJ"),
-                     F.lit(None).cast("string").alias("MEMBER_SEX"), F.col("EFFECTIVE_DATE").alias("OPUS_DATE")))
-    return temp, rows
+def gtln_split(chk, member):
+    """Script 10: NOT IN / IN (SELECT system_mph_no FROM azbj_gtln_member_data).
+    NOT IN with a NULL in the sub-query returns no row in Oracle -- reproduced (with a warning)."""
+    keys = member.select("SYSTEM_MPH_NO").distinct()
+    has_null = keys.where(F.col("SYSTEM_MPH_NO").isNull()).limit(1).count() > 0
+    k = keys.where(F.col("SYSTEM_MPH_NO").isNotNull())
+    gtln = chk.limit(0) if has_null else chk.where(F.col("SYSTEM_MPH_NO").isNotNull()).join(F.broadcast(k), "SYSTEM_MPH_NO", "left_anti")
+    mem = chk.join(F.broadcast(k), "SYSTEM_MPH_NO", "left_semi")
+    return gtln, mem, has_null
 
 
-def conform_summary(df):
-    num = {"BENEFIT_TERM", "MEMBER_CNT", "PREM", "SUM_ASSURED"}
-    return df.select(*[(F.col(c).cast(NUM) if c in num else F.col(c).cast("timestamp") if c == "OPUS_DATE"
-                        else F.col(c).cast("string")).alias(c) for c in SUMMARY_COLS])
+def pmjj_rows(mph, mpc):
+    """Script 11 PMJJ: mph_data WHERE system_mph_no IN (SELECT master_policy_no FROM master contract WHERE PMJJ)."""
+    k = mpc.where(F.col("SCHEME_TYPE") == "PMJJ").select(F.col("MASTER_POLICY_NO").alias("SYSTEM_MPH_NO")).distinct()
+    return mph.join(F.broadcast(k), "SYSTEM_MPH_NO", "left_semi")
 
 
-# ---------------------------------------------------------------- Excel, laid out like Oracle's delivered file
-def _month_first(s):
-    """'JUN-2026' -> date(2026, 6, 1): the delivered file holds these as dates shown mmm-yy."""
-    if s is None:
-        return None
-    m = dt.datetime.strptime(s.title(), "%b-%Y")
-    return dt.datetime(m.year, m.month, 1)
-
-
-def write_nasir_xlsx(spark, df, path):
+def write_file_xlsx(spark, df, cols, path):
+    """One sheet (Sheet1), header = Oracle's column names. Dates as Excel dates, numbers as numbers,
+    policy numbers as numbers (as in the delivered Nasir file), NULL as an empty cell. Collected to the driver."""
     import io
     import openpyxl
     from openpyxl.cell import WriteOnlyCell
-    rows = (df.select(*[c for c in SUMMARY_COLS if c != "OPUS_DATE"], wall_date("OPUS_DATE").alias("OPUS_DATE"))
-              .collect())
+    rows = df.select(*cols).collect()
     wb = openpyxl.Workbook(write_only=True)
     ws = wb.create_sheet("Sheet1")
-    ws.append(SUMMARY_COLS)
+    ws.append(cols)
 
     def cellv(c, v):
         if v is None:
             return None
-        if c in ("MNTH_YR", "MEMBER_DOJ"):
-            x = WriteOnlyCell(ws, _month_first(v)); x.number_format = "mmm-yy"
+        if c in DATE_COLS:
+            x = WriteOnlyCell(ws, dt.datetime(v.year, v.month, v.day))
+            x.number_format = "mm-dd-yy"
             return x
-        if c == "OPUS_DATE":
-            x = WriteOnlyCell(ws, dt.datetime(v.year, v.month, v.day)); x.number_format = "mm-dd-yy"
-            return x
-        if c == "MASTER_POLICY_NO":
+        if c == "SYSTEM_MPH_NO":
             return int(v) if str(v).isdigit() and str(int(v)) == str(v) else v
+        if c in TEXT_COLS:
+            # Oracle's export turns digit-only text into a number (e.g. BOOKING_FREQUENCY '01' -> 1)
+            return int(v) if isinstance(v, str) and v.isdigit() else v
         if isinstance(v, Decimal):
             return int(v) if v == v.to_integral_value() else float(v)
         return v
     for r in rows:
-        ws.append([cellv(c, r[c]) for c in SUMMARY_COLS])
+        ws.append([cellv(c, r[c]) for c in cols])
     buf = io.BytesIO()
     wb.save(buf)
     data = buf.getvalue()
@@ -377,147 +297,126 @@ def write_nasir_xlsx(spark, df, path):
     return len(rows), len(data)
 
 
-# ---------------------------------------------------------------- recon against Oracle's delivered file
-def _key(r):
-    """One comparable tuple per row, from either side."""
-    def mon(v):
-        if v is None or v == "":
-            return None
-        if isinstance(v, (dt.datetime, dt.date)):
-            return f"{v.year:04d}-{v.month:02d}"
-        m = dt.datetime.strptime(str(v).title(), "%b-%Y")
-        return f"{m.year:04d}-{m.month:02d}"
-
-    def day(v):
-        return None if v in (None, "") else f"{v.year:04d}-{v.month:02d}-{v.day:02d}"
-
-    def n(v):
-        return None if v in (None, "") else round(float(v), 4)
-
-    def s(v):
-        return None if v in (None, "") else str(v)
-
-    mph = None if r[1] in (None, "") else str(r[1]).lstrip("0") or "0"
-    return (s(r[0]), mph, s(r[2]), mon(r[3]), n(r[4]), n(r[5]), s(r[6]), n(r[7]), n(r[8]), mon(r[9]), s(r[10]), day(r[11]))
+# ---------------------------------------------------------------- recon (when Oracle's file is on S3)
+def _norm(c, v):
+    if v is None or v == "":
+        return None
+    if c in DATE_COLS:
+        return v.strftime("%Y-%m-%d") if hasattr(v, "strftime") else str(v)[:10]
+    if c == "SYSTEM_MPH_NO":
+        return str(v).split(".")[0].lstrip("0") or "0"
+    if c in TEXT_COLS:
+        t = str(v)
+        if t.endswith(".0") and t[:-2].isdigit():
+            t = t[:-2]
+        return str(int(t)) if t.isdigit() else t      # '01' == 1, as in Oracle's export
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return str(v)
 
 
-def recon_nasir(spark, ours, xlsx_path):
+def _same(a, b):
+    if isinstance(a, float) and isinstance(b, float):
+        return abs(a - b) <= 1e-6 * max(1.0, abs(a), abs(b))
+    return a == b
+
+
+def recon_file(spark, ours_df, cols, xlsx_path, label):
+    """Row match on SYSTEM_MPH_NO, then column by column. Numbers equal within 1e-6 relative (Excel holds doubles;
+    Oracle's unrounded reserves have ~38 digits, ours 10 dp)."""
     import io
-    import collections
     import openpyxl
     raw = spark.read.format("binaryFile").load(xlsx_path).select("content").first()
     wb = openpyxl.load_workbook(io.BytesIO(bytes(raw["content"])), read_only=True, data_only=True)
-    ws = wb.worksheets[0]
-    it = ws.iter_rows(values_only=True)
-    head = [str(h).upper() for h in next(it)]
-    if head != SUMMARY_COLS:
-        print("   !! header differs:", head)
-    theirs = collections.Counter(_key(r) for r in it if any(x is not None for x in r))
-    mine = collections.Counter(_key(tuple(r)) for r in
-                               ours.select(*[c for c in SUMMARY_COLS if c != "OPUS_DATE"],
-                                           wall_date("OPUS_DATE").alias("OPUS_DATE")).collect())
-    only_o, only_m = theirs - mine, mine - theirs
-    print(f"   recon: Oracle rows={sum(theirs.values())}  ours={sum(mine.values())}  "
-          f"matched={sum((theirs & mine).values())}  only Oracle={sum(only_o.values())}  only ours={sum(only_m.values())}")
-    by = lambda cnt: collections.Counter({k: v for k, v in collections.Counter(  # noqa: E731
-        (x[6], x[0]) for x in cnt.elements()).items()})
-    print("   only Oracle by (type, scheme type):", dict(by(only_o)))
-    print("   only ours   by (type, scheme type):", dict(by(only_m)))
-    for lbl, cnt in (("only Oracle", only_o), ("only ours", only_m)):
-        for k in list(cnt.elements())[:8]:
-            print(f"     {lbl}: {k}")
-    return sum(only_o.values()) + sum(only_m.values())
+    it = wb.worksheets[0].iter_rows(values_only=True)
+    head = [str(h).upper().strip() for h in next(it)]
+    if head != cols:
+        print(f"   !! {label}: header differs from script layout:\n      Oracle={head}\n      ours  ={cols}")
+    common = [c for c in cols if c in head]
+    oi = {c: head.index(c) for c in common}
+    theirs = {}
+    for r in it:
+        if not any(x is not None for x in r):
+            continue
+        theirs.setdefault(_norm("SYSTEM_MPH_NO", r[oi["SYSTEM_MPH_NO"]]), []).append({c: _norm(c, r[oi[c]]) for c in common})
+    mine = {}
+    for r in ours_df.select(*common).collect():
+        mine.setdefault(_norm("SYSTEM_MPH_NO", r["SYSTEM_MPH_NO"]), []).append({c: _norm(c, r[c]) for c in common})
+    only_o, only_m = sorted(set(theirs) - set(mine)), sorted(set(mine) - set(theirs))
+    dupe = [k for k in set(theirs) | set(mine) if len(theirs.get(k, [])) > 1 or len(mine.get(k, [])) > 1]
+    diffs = {c: [] for c in common}
+    for k in set(theirs) & set(mine):
+        if k in dupe:
+            continue
+        a, b = theirs[k][0], mine[k][0]
+        for c in common:
+            if not _same(a[c], b[c]):
+                diffs[c].append((k, a[c], b[c]))
+    print(f"   {label} recon: Oracle schemes={len(theirs)} ours={len(mine)} only Oracle={len(only_o)} "
+          f"only ours={len(only_m)} schemes on 2+ rows (not compared)={len(dupe)}")
+    for lbl, ks in (("only Oracle", only_o), ("only ours", only_m)):
+        if ks:
+            print(f"     {lbl}: {ks[:10]}")
+    bad = {c: d for c, d in diffs.items() if d}
+    for c, d in bad.items():
+        print(f"     {c}: {len(d)} schemes differ, e.g. (scheme, Oracle, ours) {d[:3]}")
+    if not bad and not only_o and not only_m:
+        print("     every column matches")
+    return len(only_o) + len(only_m) + sum(len(d) for d in bad.values())
 
 
 # ================================================================== main
 def main():
-    spark = build_spark("Group_step9_nasir")
-    spark.conf.set("spark.sql.adaptive.enabled", "true")
+    spark = build_spark("Group_step10_gtln_files")
     p = load_run_params(spark, VALUATION_MONTH)
-    state = load_table_state(spark, VALUATION_MONTH)
     vm, rid = p["VALUATION_MONTH"], p["RUN_ID"]
-    m_from, m_to = p["NASIR_FROM_DATE"], p["NASIR_TO_DATE"]
-    if m_from is None or m_to is None:
-        raise ValueError("run_params NASIR_FROM_DATE / NASIR_TO_DATE are NULL -- rerun step 0")
     S = lambda what: Stage(spark, vm, PROCESS, what, rid)              # noqa: E731
-    rd = lambda k: read_src(spark, BRONZE[k], *DATE_STORAGE[k], label=k)   # noqa: E731
-    sysdate = NASIR_SYSDATE or dt.datetime.combine(p["RUN_DATE"], dt.time(23, 59, 59))
-    print(f"run_params: month {m_from} .. {m_to}, script 8 SYSDATE {sysdate}")
+    tag = f"{vm.strftime('%b').upper()}_{vm.year}"
+    rd_out = lambda n: spark.read.format(FILE_FORMAT).load(OUT_BASE + n + "/")   # noqa: E731
+    chk = rd_out("mph_data_check").cache()
+    mph = rd_out("mph_data").cache()
+    member = rd_out("azbj_gtln_member_data")
+    mpc = read_src(spark, BRONZE["mpc"], *DATE_STORAGE["mpc"], label="mpc").select("MASTER_POLICY_NO", "SCHEME_TYPE")
 
-    mpc = rd("mpc").select("MASTER_POLICY_NO", "SCHEME_TYPE", "POLICY_HOLDER").cache()
-    with S(f"script 8: MD uploads in the last 90 days (SYSDATE {sysdate})") as st:
-        summary = rd("summary").select("MASTER_POLICY_NO", "UPLOAD_DATE", "UPLOAD_TYPE")
-        keys = md_upload_keys(summary, mpc, sysdate).cache()
-        st.rows = keys.count()
-        lo = dt.datetime.combine(p["RUN_DATE"], dt.time(0, 0))
-        edge = summary.where((F.col("UPLOAD_TYPE") == "MD")
-                             & (F.unix_timestamp("UPLOAD_DATE") > F.lit(epoch(lo) - 90 * 86400))
-                             & (F.unix_timestamp("UPLOAD_DATE") <= F.lit(epoch(sysdate) - 90 * 86400))).count()
-        st.note = (f"MD uploads whose inclusion depends on the hour script 8 ran (run day 00:00 vs SYSDATE)={edge}"
-                   + ("" if edge == 0 else " -- set NASIR_SYSDATE if the recon differs on these"))
+    gtln, mem, has_null = gtln_split(chk, member)
+    jobs = [("GTLN", f"GTLN_{tag}.xlsx", file_frame(gtln, GTLN_FILE), [o for o, _ in GTLN_FILE]),
+            ("GTLN_MEMBER", f"GTLN_MEMBER_{tag}.xlsx", file_frame(mem, GTLN_MEMBER_FILE), [o for o, _ in GTLN_MEMBER_FILE]),
+            ("PMJJ", f"PMJJ_{tag}.xlsx", file_frame(pmjj_rows(mph, mpc), PMJJ_FILE), [o for o, _ in PMJJ_FILE])]
+    if has_null:
+        print("   !! azbj_gtln_member_data has a NULL SYSTEM_MPH_NO: Oracle's NOT IN returns no row -> GTLN file empty")
 
-    with S("script 8: group_summary_deletion_04") as st:
-        cert_state = state.get(("azbj_certificate_policy", "MORATORIUM_UPDATE"))
-        if cert_state != "POST":
-            raise RuntimeError(f"script 8 reads the certificate AFTER the moratorium update; bronze state is {cert_state}. "
-                               "Run step 4 first and point BRONZE['cert'] at its silver copy.")
-        sch = keys.select("MASTER_POLICY_NO").distinct()
-        cert = rd("cert")
-        need_cols(cert, CERT_COLS8, "azbj_certificate_policy")
-        cert = cert.select(*CERT_COLS8).join(F.broadcast(sch), "MASTER_POLICY_NO", "left_semi")
-        cext = rd("cext")
-        need_cols(cext, CEXT_COLS8, "azbj_certificate_policy_extn")
-        cext = cext.select(*CEXT_COLS8).join(F.broadcast(sch), "MASTER_POLICY_NO", "left_semi")
-        det = rd("detail")
-        need_cols(det, DETAIL_COLS8, "azbj_grp_upload_detail")
-        d04 = write_out(conform_summary(build_deletion_04(det.select(*DETAIL_COLS8), keys, cert, cext, mpc, m_from, m_to)),
-                        "group_summary_deletion_04", SUMMARY_COLS)
-        st.rows = d04.count()
-        st.note = "by scheme type: " + ", ".join(f"{r[0]}={r[1]}" for r in d04.groupBy("SCHEME_TYPE").count().collect())
-    log_msg(spark, vm, "NASIR_DELETION_04", f"COMPLETED rows={st.rows}", rid)
-
-    with S(f"script 8_1: TR rows (acc_ext TR effective >= {m_from})") as st:
-        acc = rd("accext").select("MASTER_POLICY_NO", "EVENT_TYPE_CODE", "EFFECTIVE_DATE", "UPLOAD_DATE", "AMOUNT").cache()
-        temp, tr_rows = build_tr_rows(acc, det.select("MASTER_POLICY_NO", "UPLOAD_TYPE", "RECORD_STATUS",
-                                                      "BASIC_SA_GRANTED"), mpc, m_from)
-        if tr_rows is None:
-            st.rows, st.note = 0, "no TR effective in the month: Oracle skips script 8_1"
-            tr_rows = None
-        else:
-            write_out(temp, "nasir_tr_member_counts")                    # Oracle's TEMP_05092024_02
-            tr_rows = write_out(conform_summary(tr_rows), "nasir_tr_rows", SUMMARY_COLS)
-            st.rows = tr_rows.count()
-
-    with S("script 9: Nasir file rows (temp_upld + deletion + deletion_04[GTLN/GCPL/GSJS] + TR)") as st:
-        t1 = conform_summary(spark.read.format(FILE_FORMAT).load(OUT_BASE + "group_summary_temp_upld/"))
-        t2 = conform_summary(spark.read.format(FILE_FORMAT).load(OUT_BASE + "group_summary_deletion/"))
-        t3 = d04.where(F.col("SCHEME_TYPE").isin(*NASIR_DEL04_KEEP))
-        parts = [t1.withColumn("_part", F.lit(1)), t2.withColumn("_part", F.lit(2)), t3.withColumn("_part", F.lit(3))]
-        if tr_rows is not None:
-            parts.append(tr_rows.withColumn("_part", F.lit(4)))
-        u = parts[0]
-        for x in parts[1:]:
-            u = u.unionByName(x)
-        nasir = write_out(u.orderBy("_part", "SCHEME_TYPE", "MASTER_POLICY_NO", "UPLOAD_TYPE", "MNTH_YR", "OPUS_DATE"),
-                          "group_data_opus", SUMMARY_COLS + ["_part"])
-        st.rows = nasir.count()
-        st.note = "rows by part: " + ", ".join(f"{r[0]}={r[1]}" for r in sorted(nasir.groupBy("_part").count().collect()))
-    log_msg(spark, vm, "NASIR_FILE", f"rows={st.rows}", rid)
-
-    name = f"Group_Data_OPUS_Date_{vm.strftime('%b').upper()}_{vm.year}.xlsx"
-    if WRITE_FILE:
-        with S(f"write {name}") as st:
-            st.rows, size = write_nasir_xlsx(spark, nasir.orderBy("_part", "SCHEME_TYPE", "MASTER_POLICY_NO"),
-                                             OUT_BASE + "files/" + name)
-            st.note = f"{OUT_BASE}files/{name} ({size:,} bytes)"
-    if RECON_XLSX:
-        with S(f"recon against Oracle's file {RECON_XLSX}") as st:
-            diff = recon_nasir(spark, nasir.select(*SUMMARY_COLS), RECON_XLSX)
-            st.note = "MATCH" if diff == 0 else f"{diff} rows differ"
-    print("\nTotals by part / upload type:")
-    nasir.groupBy("_part", "UPLOAD_TYPE").agg(F.count(F.lit(1)).alias("rows"), F.sum("MEMBER_CNT").alias("members"),
-                                              F.sum("PREM").alias("prem")).orderBy("_part", "UPLOAD_TYPE").show(50, False)
-    return nasir
+    results = {}
+    for label, name, df, cols in jobs:
+        df = df.orderBy(F.col("SYSTEM_MPH_NO").asc_nulls_last()).cache()
+        with S(f"{label}: {name}") as st:
+            n = df.count()
+            checks = []
+            for c in ("UIN", "NO_OF_DEATHS", "GPW_PREMIUM_FY", "GPW_CHANGE_SA_FIRSTYEAR"):
+                if c in cols:
+                    k = df.where(F.col(c).isNull()).count()
+                    if k:
+                        checks.append(f"{c} NULL on {k}")
+            st.rows = n
+            if WRITE_FILES:
+                rows, size = write_file_xlsx(spark, df, cols, OUT_BASE + "files/" + name)
+                st.note = f"{OUT_BASE}files/{name} ({size:,} bytes, {len(cols)} columns)"
+            else:
+                st.note = "WRITE_FILES=False: not written"
+            if checks:
+                st.note += "; " + "; ".join(checks)
+        log_msg(spark, vm, f"FILE_{label}", f"rows={n}", rid)
+        src = RECON.get(label)
+        if src:
+            with S(f"recon {label} against {src}") as st:
+                d = recon_file(spark, df, cols, src, label)
+                st.note = "MATCH" if d == 0 else f"{d} differences"
+                results[label] = d
+    print("\nNotes on NULL columns:")
+    print("  GPW_PREMIUM_FY / change columns NULL on PMJJ -> az_vt_postings not loaded (data3 pending for those schemes);")
+    print("  GTLN files recompute GPW in script 03, so they do not need it.")
+    print("  UIN / NO_OF_DEATHS NULL -> rerun step 5 cells after azbj_product_uin / azbj_gtl_clm_info are loaded.")
+    return results
 
 
 if __name__ == "__main__":
