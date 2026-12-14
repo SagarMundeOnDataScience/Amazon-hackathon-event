@@ -1,40 +1,36 @@
-Product	         Tables	                                                                 Fallback file
-GTLN	           mph_data, MPH_DATA_CHECK	                                               GTLN_JUN_2026, GTLN_MEMBER_JUN_2026, PMJJ_JUN_2026
-Credit life	     gssk_GCPLMFI_val_data1, gssk_GCPLMFI_val_data_final1, total_mph	       GSSK_VAL_DATA, GSJS_VAL_DATA
-MFI deletion	   gcpl_MFI_valuation_dl	                                                 MFI_Deletion_JUN_2026
-Moratorium	     GSSK_MORATORIUM_CALC	                                                   GSSK_Moratorium_Summary, GSSK_MORATORIUM_DATA_JUL_2026.csv
-Nasir	           moratorium_data1, group_summary_temp_upld, group_summary_deletion,      Group_Data_OPUS_Date_JUN_2026
-                  group_summary_deletion_04, 
-                  TEMP_05092024_02	
-Fund-based	     none beyond section 1	                                                 GGG_GLE_GSG_JUN_2026, GLTP_JUN_2026
-Member level	   VAL_GTLN_MEM_JUN26, VAL_GTLN_MEM_JUN26_08, PMJJ member table	           The DBA keeps these copies, so they should still exist
+Hi team,
 
+We generated GTLN_JUN_2026.xlsx, GTLN_MEMBER_JUN_2026.xlsx and PMJJ_JUN_2026.xlsx on the new platform and compared them cell by cell with the files from Oracle's June run.
 
+GTLN_MEMBER and PMJJ: every column matches.
+GTLN: the same 905 schemes on both sides. Every column matches for all schemes except one column on 3 schemes.
 
-Table	                               Why	                                             
-azbj_grp_acc_value_dtls_temp	The only source for the GGG/GLE/GSG and GLTP files	      
-az_vt_postings	              Change-in-SA and change-in-DOB premium split (PMJJ file, member tables) and the adjustment date in the GSSK repair	
-azbj_grp_account_monthly	    Only if we port the interest calculation	
+Scheme	Column	Oracle file	New platform
+609742394	AVERAGE_OUTSTANDING_PERIOD	blank	124.00
+501255910	AVERAGE_OUTSTANDING_PERIOD	blank	182.00
+579402206	AVERAGE_OUTSTANDING_PERIOD	blank	120.00
 
+What the column is. Average Outstanding Period = Total Outstanding Period ÷ No. of Members, rounded to 2 decimals. It's derived from two other columns in the same file and doesn't feed any reserve or premium figure.
 
-Confirm Rates: GGG/GSG/GLE 6.66, SSS 6.92 and GSP 6.57
+Why Oracle left it blank for these 3 schemes:
 
+In Oracle, the reserve step calculates Reserves and Total Outstanding Period. It doesn't run as one statement: it is split into 50 background jobs running in parallel.
+The next step computes the average for all schemes at once. It doesn't wait for those 50 jobs to finish.
+For these 3 schemes, the reserve jobs were still running when the average was taken. At that moment their Total Outstanding Period was still empty, so the average came out blank.
+The reserve jobs then finished and filled Total Outstanding Period and Reserves. Nothing recalculates the average after that, so the blank stayed in the file.
 
-@Deepak DWH TEAM  >>> Snapshot dates. When azbj_grp_upload_detail and ac_v_account_categories were loaded, and confirmation that the source database was not refreshed between data onboarding and snapshot you taken
+This is a timing effect of how Oracle schedules its jobs, not a calculation rule, so it can differ from month to month.
 
-@Jivan Yelpale >>  Step 7 repair. Whether it ran in June and for which schemes.
-               >>  Manual fixes in June. Any one-off updates or deletes the operator ran, like the two we found for other months.
-               >>  Duplicate delete on azbj_grp_acc_ext. How many rows the day 2 script deleted in June.
-               >>  File layouts. Column headers and sheet names of each output file, if the files themselves can’t be shared.
-               >>   GLTP fund value extraction. Whether it is a monthly deliverable ?
+How you can verify it with Oracle's own file: for these 3 schemes, Oracle's file has Total Outstanding Period and No. of Members filled in, and both match ours exactly. Dividing one by the other gives our value:
 
-Silver output path. Where our outputs should be written; the code has a placeholder.
-Rotate the S3 key that was hardcoded in older project docs.
+Scheme	Members (Oracle file)	Total Outstanding Period (Oracle file)	Total ÷ Members	New platform
+609742394	[ ]	[ ]	[ ]	124.00
+501255910	[ ]	[ ]	[ ]	182.00
+579402206	[ ]	[ ]	[ ]	120.00
 
+For the other 902 schemes, Oracle's average equals this same formula, and ours matches it.
 
+Conclusion: the new platform fills the value Oracle's formula is meant to produce. All other figures, including Reserves, GPW, Sum Assured and Members, match Oracle exactly. We propose to accept this as a documented difference rather than deliberately blanking these values. Please let us know if you'd prefer otherwise.
 
-Three points to highlight:
-
-Two columns were overwritten without a backup: ADD_INSRD_RELATION (now ‘ABC’) and ACTIVITY_LOG. I have not found any output that reads them, and I’ll check again as I build each remaining step.
-azbj_grp_acc_ext is the real gap. Day 2 deleted duplicate rows, bronze is after that delete, and the day 1 GPW script ran before it. If duplicates existed, Oracle’s GPW includes them and ours won’t. Item 4 above tells us whether this matters.
-Negative account values were zeroed before the snapshot. That matches the output files, so there is no issue.
+Regards,
+Sagar
