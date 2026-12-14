@@ -1,103 +1,13 @@
-# =============================================================================
-#  UL file -- merge the part files into ONE .TXT, server-side (boto3 UploadPartCopy)
-#  Run AFTER the file-gen cell has written the part files.
-#  No bytes pass through the notebook: S3 stitches the parts together itself.
-#  Parts are NOT deleted; remove the folder yourself once the file is checked.
-# =============================================================================
-import re
-import boto3
-from botocore.config import Config
-from pyspark.sql import functions as F
-
-PARTS_DIR  = "s3a://gold/Valuation/June_Run/Gold/June26/filegen/UL/VAL_UL_JUN2026_oracle"
-FINAL_FILE = "s3a://gold/Valuation/June_Run/Gold/June26/filegen/UL/VAL_UL_JUN2026.TXT"
-EXPECTED_RECORDS = 11_155_236
-MIN_PART = 5 * 1024 * 1024          # S3 rule: every part except the last >= 5 MB
-
-
-def split_s3(uri):
-    b, _, k = re.sub(r"^s3a?://", "", uri).partition("/")
-    return b, re.sub(r"/{2,}", "/", k).strip("/")
-
-
-def s3_client_from_spark(spark):
-    """Same endpoint and keys the Spark session already uses -- nothing hardcoded."""
-    h = spark._jsc.hadoopConfiguration()
-    endpoint = h.get("fs.s3a.endpoint")
-    ssl = (h.get("fs.s3a.connection.ssl.enabled") or "true") == "true"
-    if not endpoint.startswith("http"):
-        endpoint = ("https://" if ssl else "http://") + endpoint
-    return boto3.client(
-        "s3", endpoint_url=endpoint,
-        aws_access_key_id=h.get("fs.s3a.access.key"),
-        aws_secret_access_key=h.get("fs.s3a.secret.key"),
-        region_name="us-east-1",
-        config=Config(s3={"addressing_style": "path"},
-                      retries={"max_attempts": 10, "mode": "standard"}))
-
-
-def list_parts(s3, bucket, prefix):
-    parts = []
-    for page in s3.get_paginator("list_objects_v2").paginate(
-            Bucket=bucket, Prefix=prefix + "/"):
-        for o in page.get("Contents", []):
-            name = o["Key"].rsplit("/", 1)[-1]
-            if name.startswith("part-") and o["Size"] > 0:
-                parts.append((o["Key"], o["Size"]))
-    return sorted(parts)
-
-
-def merge_parts(s3, parts_dir, final_file):
-    bucket, prefix = split_s3(parts_dir)
-    fbucket, fkey = split_s3(final_file)
-    if bucket != fbucket:
-        raise ValueError("parts and final file must be in the same bucket")
-
-    parts = list_parts(s3, bucket, prefix)
-    total = sum(sz for _, sz in parts)
-    print(f"part files: {len(parts)}   total bytes: {total:,}")
-    if not parts:
-        raise RuntimeError(f"no part files under {parts_dir}")
-    small = [k for k, sz in parts[:-1] if sz < MIN_PART]
-    if small:
-        raise RuntimeError(f"{len(small)} part(s) under 5 MB, e.g. {small[0]} -- "
-                           "lower N_PARTS in the file-gen cell and rerun it")
-
-    upload_id = s3.create_multipart_upload(Bucket=bucket, Key=fkey)["UploadId"]
-    try:
-        etags = []
-        for i, (key, _sz) in enumerate(parts, 1):
-            r = s3.upload_part_copy(Bucket=bucket, Key=fkey, UploadId=upload_id,
-                                    PartNumber=i,
-                                    CopySource={"Bucket": bucket, "Key": key})
-            etags.append({"PartNumber": i, "ETag": r["CopyPartResult"]["ETag"]})
-            if i % 10 == 0 or i == len(parts):
-                print(f"  copied {i}/{len(parts)}")
-        s3.complete_multipart_upload(Bucket=bucket, Key=fkey, UploadId=upload_id,
-                                     MultipartUpload={"Parts": etags})
-    except Exception:
-        s3.abort_multipart_upload(Bucket=bucket, Key=fkey, UploadId=upload_id)
-        raise
-
-    final_size = s3.head_object(Bucket=bucket, Key=fkey)["ContentLength"]
-    print(f"\nfinal file : {final_file}")
-    print(f"bytes      : {final_size:,}   (parts total {total:,})  "
-          f"{'OK' if final_size == total else '*** MISMATCH ***'}")
-    if final_size != total:
-        raise RuntimeError("merged size differs from the sum of the parts")
-    return final_size
-
-
-# ---- run ---------------------------------------------------------------------
-s3 = s3_client_from_spark(spark)
-merge_parts(s3, PARTS_DIR, FINAL_FILE)
-
-# ---- verify the merged file with Spark ----------------------------------------
-back = spark.read.text(FINAL_FILE)
-n = back.count()
-print(f"records    : {n:,}   (expect {EXPECTED_RECORDS:,})  "
-      f"{'OK' if n == EXPECTED_RECORDS else '*** MISMATCH ***'}")
-(back.select(F.size(F.split(F.regexp_replace("value", "\r$", ""), ",", -1)).alias("n_fields"))
-     .groupBy("n_fields").count().show())       # must be one row: 339
-crlf = back.filter(~F.col("value").endswith("\r")).count()
-print(f"lines without CRLF: {crlf}   (expect 0)")
+from pyspark.sql import functions as F, types as T
+for key in ["pss", "psd"]:
+    df = read_tbl(spark, BRONZE[key])
+    ts = [f.name for f in df.schema.fields if isinstance(f.dataType, (T.TimestampType, T.DateType))]
+    print(f"\n== {key}: timestamp columns {ts}")
+    for c in ts:
+        utc = F.date_format(F.to_utc_timestamp(F.col(c), spark.conf.get("spark.sql.session.timeZone")), "HH:mm:ss")
+        r = (df.where(F.col(c).isNotNull())
+               .agg(F.count("*").alias("n"),
+                    F.sum((utc == "00:00:00").cast("int")).alias("utc_0000"),
+                    F.sum((utc == "18:30:00").cast("int")).alias("utc_1830"))
+               .first())
+        print(f"  {c:28s} rows={r['n']:>10}  00:00 UTC={r['utc_0000']:>10}  18:30 UTC={r['utc_1830']:>10}")
